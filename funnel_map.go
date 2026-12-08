@@ -27,6 +27,7 @@ type FunnelMap[K cmp.Ordered, V any] struct {
 	_        noCopy
 	table    unsafe.Pointer // [*funnelTable]
 	intKey   bool
+	canDedup bool
 	shrinkOn bool // [WithAutoShrink]
 	seed     uintptr
 	keyHash  HashFunc
@@ -109,6 +110,7 @@ func (m *FunnelMap[K, V]) init(
 	if cfg.valEqual != nil {
 		m.valEqual = cfg.valEqual
 	}
+	m.canDedup = canDedupValue[V](m.valEqual, cfg.valEqual)
 
 	m.seed = uintptr(rand.Uint64())
 	newLen := fCalcTableLen(cfg.capacity)
@@ -202,9 +204,8 @@ func (m *FunnelMap[K, V]) Store(key K, value V) {
 	h2w := broadcast(h2v)
 	idx := table.mask & h1v
 	root := table.buckets.At(idx)
-	var overflow bool
-	// Fast path: lock-free read
-	{
+	// Fast path: a safely comparable, unchanged value needs no write.
+	if m.canDedup {
 		meta := loadUint64(&root.meta)
 		for marked := fMarkZeroBytes(meta ^ h2w); marked != 0; marked &= marked - 1 {
 			j := firstMarkedByteIndex(marked)
@@ -212,7 +213,7 @@ func (m *FunnelMap[K, V]) Store(key K, value V) {
 				if cacheHash[K]() {
 					e := (*entryWithHash[K, V])(ePtr)
 					if e.hash == hash && e.key == key {
-						if m.valEqual != nil && m.valEqual(
+						if m.valEqual(
 							noescape(unsafe.Pointer(&e.val)),
 							noescape(unsafe.Pointer(&value)),
 						) {
@@ -222,7 +223,7 @@ func (m *FunnelMap[K, V]) Store(key K, value V) {
 					}
 				} else {
 					if (*entryNoHash[K, V])(ePtr).key == key {
-						if m.valEqual != nil && m.valEqual(
+						if m.valEqual(
 							noescape(unsafe.Pointer(&(*entryNoHash[K, V])(ePtr).val)),
 							noescape(unsafe.Pointer(&value)),
 						) {
@@ -235,13 +236,12 @@ func (m *FunnelMap[K, V]) Store(key K, value V) {
 		}
 		if meta&opNextMask != 0 {
 			if v, ok := table.overflow.Load(key); ok {
-				if m.valEqual != nil && m.valEqual(
+				if m.valEqual(
 					noescape(unsafe.Pointer(&v)),
 					noescape(unsafe.Pointer(&value)),
 				) {
 					return
 				}
-				overflow = true
 			}
 		}
 	}
@@ -309,10 +309,9 @@ slowPath:
 			}
 		}
 	}
+	var overflow bool
 	if meta&opNextMask != 0 {
-		if !overflow {
-			_, overflow = table.overflow.Load(key)
-		}
+		_, overflow = table.overflow.Load(key)
 	}
 
 	if !overflow {
@@ -354,13 +353,13 @@ slowPath:
 
 // Delete removes a key-value pair.
 func (m *FunnelMap[K, V]) Delete(key K) {
-	m.compute(&key, nil, computeSkipIfNotFound|computeUsesValue)
+	m.compute(&key, nil, nil, computeSkipIfNotFound|computeUsesValue)
 }
 
 // LoadOrStore retrieves an existing value or stores a new one if the key
 // doesn't exist.
 func (m *FunnelMap[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
-	return m.compute(&key, unsafe.Pointer(&value), computeInit|computeSkipIfFound|computeUsesValue)
+	return m.compute(&key, &value, nil, computeInit|computeSkipIfFound|computeUsesValue)
 }
 
 // LoadOrStoreFn returns the existing value for the key if
@@ -383,7 +382,7 @@ func (m *FunnelMap[K, V]) LoadOrStoreFn(
 		}
 		e.Update(newValueFn())
 	}
-	return m.compute(&key, unsafe.Pointer(&fn), computeInit|computeSkipIfFound)
+	return m.compute(&key, nil, fn, computeInit|computeSkipIfFound)
 }
 
 // LoadAndUpdate retrieves the value associated with the given key and updates
@@ -399,17 +398,17 @@ func (m *FunnelMap[K, V]) LoadOrStoreFn(
 //   - loaded: True if the key existed and the value was updated,
 //     false otherwise.
 func (m *FunnelMap[K, V]) LoadAndUpdate(key K, value V) (previous V, loaded bool) {
-	return m.compute(&key, unsafe.Pointer(&value), computeSkipIfNotFound|computeUsesValue)
+	return m.compute(&key, &value, nil, computeSkipIfNotFound|computeUsesValue)
 }
 
 // LoadAndDelete retrieves the value for a key and deletes it from the map.
 func (m *FunnelMap[K, V]) LoadAndDelete(key K) (previous V, loaded bool) {
-	return m.compute(&key, nil, computeSkipIfNotFound|computeUsesValue)
+	return m.compute(&key, nil, nil, computeSkipIfNotFound|computeUsesValue)
 }
 
 // Swap stores a key-value pair and returns the previous value if any.
 func (m *FunnelMap[K, V]) Swap(key K, value V) (previous V, loaded bool) {
-	return m.compute(&key, unsafe.Pointer(&value), computeInit|computeUsesValue)
+	return m.compute(&key, &value, nil, computeInit|computeUsesValue)
 }
 
 // CompareAndSwap atomically replaces an existing value with a new value.
@@ -433,7 +432,7 @@ func (m *FunnelMap[K, V]) CompareAndSwap(key K, old V, new V) (swapped bool) {
 			}
 		}
 	}
-	m.compute(&key, unsafe.Pointer(&fn), computeSkipIfNotFound)
+	m.compute(&key, nil, fn, computeSkipIfNotFound)
 	return swapped
 }
 
@@ -458,7 +457,7 @@ func (m *FunnelMap[K, V]) CompareAndDelete(key K, old V) (deleted bool) {
 			}
 		}
 	}
-	m.compute(&key, unsafe.Pointer(&fn), computeSkipIfNotFound)
+	m.compute(&key, nil, fn, computeSkipIfNotFound)
 	return deleted
 }
 
@@ -488,12 +487,13 @@ func (m *FunnelMap[K, V]) Compute(
 	key K,
 	fn func(e *MapEntry[K, V]),
 ) (actual V, loaded bool) {
-	return m.compute(&key, unsafe.Pointer(&fn), computeInit)
+	return m.compute(&key, nil, fn, computeInit)
 }
 
 func (m *FunnelMap[K, V]) compute(
 	key *K,
-	val unsafe.Pointer, // *V or func(e *MapEntry[K, V])
+	val *V,
+	fn func(*MapEntry[K, V]),
 	flags computeFlags,
 ) (actual V, loaded bool) {
 	table := (*funnelTable[K, V])(loadPtr(&m.table))
@@ -520,7 +520,8 @@ func (m *FunnelMap[K, V]) compute(
 	idx := table.mask & h1v
 	root := table.buckets.At(idx)
 	// Fast path: lock-free read
-	if flags&(computeSkipIfFound|computeSkipIfNotFound|computeUsesValue) != 0 {
+	canReturnEqual := flags&computeUsesValue != 0 && val != nil && m.canDedup
+	if flags&(computeSkipIfFound|computeSkipIfNotFound) != 0 || canReturnEqual {
 		meta := loadUint64(&root.meta)
 		for marked := fMarkZeroBytes(meta ^ h2w); marked != 0; marked &= marked - 1 {
 			j := firstMarkedByteIndex(marked)
@@ -531,15 +532,11 @@ func (m *FunnelMap[K, V]) compute(
 						if flags&computeSkipIfFound != 0 {
 							return e.val, true
 						}
-						if flags&computeUsesValue != 0 {
-							if val != nil {
-								if m.valEqual != nil && m.valEqual(
-									noescape(unsafe.Pointer(&e.val)),
-									noescape(val),
-								) {
-									return e.val, true
-								}
-							}
+						if canReturnEqual && m.valEqual(
+							noescape(unsafe.Pointer(&e.val)),
+							noescape(unsafe.Pointer(val)),
+						) {
+							return e.val, true
 						}
 						goto slowPath
 					}
@@ -549,15 +546,11 @@ func (m *FunnelMap[K, V]) compute(
 						if flags&computeSkipIfFound != 0 {
 							return e.val, true
 						}
-						if flags&computeUsesValue != 0 {
-							if val != nil {
-								if m.valEqual != nil && m.valEqual(
-									noescape(unsafe.Pointer(&e.val)),
-									noescape(val),
-								) {
-									return e.val, true
-								}
-							}
+						if canReturnEqual && m.valEqual(
+							noescape(unsafe.Pointer(&e.val)),
+							noescape(unsafe.Pointer(val)),
+						) {
+							return e.val, true
 						}
 						goto slowPath
 					}
@@ -569,15 +562,11 @@ func (m *FunnelMap[K, V]) compute(
 				if flags&computeSkipIfFound != 0 {
 					return v, true
 				}
-				if flags&computeUsesValue != 0 {
-					if val != nil {
-						if m.valEqual != nil && m.valEqual(
-							noescape(unsafe.Pointer(&v)),
-							noescape(val),
-						) {
-							return v, true
-						}
-					}
+				if canReturnEqual && m.valEqual(
+					noescape(unsafe.Pointer(&v)),
+					noescape(unsafe.Pointer(val)),
+				) {
+					return v, true
 				}
 				goto slowPath
 			}
@@ -664,7 +653,7 @@ slowPath:
 	if flags == computeInit|computeSkipIfFound|computeUsesValue { //nolint:staticcheck
 		// LoadOrStore
 		if !it.loaded {
-			it.entry.val = *(*V)(val)
+			it.entry.val = *val
 			it.op = updateOp
 			retV = it.entry.val
 		}
@@ -672,7 +661,7 @@ slowPath:
 		if it.loaded {
 			if val != nil {
 				// LoadAndUpdate
-				it.entry.val = *(*V)(val)
+				it.entry.val = *val
 				it.op = updateOp
 			} else {
 				// LoadAndDelete, Delete
@@ -681,11 +670,11 @@ slowPath:
 		}
 	} else if flags == computeInit|computeUsesValue {
 		// Swap, Store
-		it.entry.val = *(*V)(val)
+		it.entry.val = *val
 		it.op = updateOp
 	} else {
 		// Compute, LoadOrStoreFn, CompareAnd...
-		(*(*func(e *MapEntry[K, V]))(val))(noEscape(&it))
+		fn(noEscape(&it))
 		retV = it.entry.val
 	}
 
@@ -1129,6 +1118,7 @@ func (m *FunnelMap[K, V]) CloneTo(clone *FunnelMap[K, V]) {
 	clone.seed = m.seed
 	clone.keyHash = m.keyHash
 	clone.valEqual = m.valEqual
+	clone.canDedup = m.canDedup
 	clone.minLen = m.minLen
 	totalSize := int(table.size.Value(0)) + table.overflow.Size()
 	newLen := fCalcTableLen(totalSize)

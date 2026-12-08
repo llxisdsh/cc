@@ -30,6 +30,7 @@ type Map[K comparable, V any] struct {
 	_        noCopy
 	table    unsafe.Pointer // [*mapTable]
 	intKey   bool
+	canDedup bool
 	shrinkOn bool // [WithAutoShrink]
 	seed     uintptr
 	keyHash  HashFunc
@@ -136,6 +137,7 @@ func (m *Map[K, V]) init(
 	if cfg.valEqual != nil {
 		m.valEqual = cfg.valEqual
 	}
+	m.canDedup = canDedupValue[V](m.valEqual, cfg.valEqual)
 
 	m.seed = uintptr(rand.Uint64())
 	newLen := calcTableLen(cfg.capacity)
@@ -228,7 +230,10 @@ func (m *Map[K, V]) Store(key K, value V) {
 	idx := table.mask & h1v
 	root := table.buckets.At(idx)
 
-	// Fast path: lock-free read
+	// Fast path: a safely comparable, unchanged value needs no write.
+	if !m.canDedup {
+		goto slowPath
+	}
 	for b := root; ; b = (*bucket)(loadPtr(&b.next)) {
 		meta := loadUint64(&b.meta)
 		for marked := markZeroBytes(meta ^ h2w); marked != 0; marked &= marked - 1 {
@@ -237,7 +242,7 @@ func (m *Map[K, V]) Store(key K, value V) {
 				if cacheHash[K]() {
 					e := (*entryWithHash[K, V])(ePtr)
 					if e.hash == hash && e.key == key {
-						if m.valEqual != nil && m.valEqual(
+						if m.valEqual(
 							noescape(unsafe.Pointer(&e.val)),
 							noescape(unsafe.Pointer(&value)),
 						) {
@@ -247,7 +252,7 @@ func (m *Map[K, V]) Store(key K, value V) {
 					}
 				} else {
 					if (*entryNoHash[K, V])(ePtr).key == key {
-						if m.valEqual != nil && m.valEqual(
+						if m.valEqual(
 							noescape(unsafe.Pointer(&(*entryNoHash[K, V])(ePtr).val)),
 							noescape(unsafe.Pointer(&value)),
 						) {
@@ -398,7 +403,7 @@ slowPath:
 // LoadOrStore retrieves an existing value or stores a new one if the key
 // doesn't exist, compatible with `sync.Map`.
 func (m *Map[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
-	return m.compute(&key, unsafe.Pointer(&value), computeInit|computeSkipIfFound|computeUsesValue)
+	return m.compute(&key, &value, nil, computeInit|computeSkipIfFound|computeUsesValue)
 }
 
 // LoadOrStoreFn returns the existing value for the key if
@@ -421,7 +426,7 @@ func (m *Map[K, V]) LoadOrStoreFn(
 		}
 		e.Update(newValueFn())
 	}
-	return m.compute(&key, unsafe.Pointer(&fn), computeInit|computeSkipIfFound)
+	return m.computeEntry(&key, fn, computeInit|computeSkipIfFound)
 }
 
 // LoadAndUpdate retrieves the value associated with the given key and updates
@@ -437,25 +442,25 @@ func (m *Map[K, V]) LoadOrStoreFn(
 //   - loaded: True if the key existed and the value was updated,
 //     false otherwise.
 func (m *Map[K, V]) LoadAndUpdate(key K, value V) (previous V, loaded bool) {
-	return m.compute(&key, unsafe.Pointer(&value), computeSkipIfNotFound|computeUsesValue)
+	return m.compute(&key, &value, nil, computeSkipIfNotFound|computeUsesValue)
 }
 
 // LoadAndDelete retrieves the value for a key and deletes it from the map.
 // compatible with `sync.Map`.
 func (m *Map[K, V]) LoadAndDelete(key K) (previous V, loaded bool) {
-	return m.compute(&key, nil, computeSkipIfNotFound|computeUsesValue)
+	return m.compute(&key, nil, nil, computeSkipIfNotFound|computeUsesValue)
 }
 
 // Swap stores a key-value pair and returns the previous value if any.
 // compatible with `sync.Map`.
 func (m *Map[K, V]) Swap(key K, value V) (previous V, loaded bool) {
-	return m.compute(&key, unsafe.Pointer(&value), computeInit|computeUsesValue)
+	return m.compute(&key, &value, nil, computeInit|computeUsesValue)
 }
 
 // Delete removes a key-value pair.
 // compatible with `sync.Map`.
 func (m *Map[K, V]) Delete(key K) {
-	m.compute(&key, nil, computeSkipIfNotFound|computeUsesValue)
+	m.compute(&key, nil, nil, computeSkipIfNotFound|computeUsesValue)
 }
 
 // CompareAndSwap atomically replaces an existing value with a new value.
@@ -479,7 +484,7 @@ func (m *Map[K, V]) CompareAndSwap(key K, old V, new V) (swapped bool) {
 			}
 		}
 	}
-	m.compute(&key, unsafe.Pointer(&fn), computeSkipIfNotFound)
+	m.computeEntry(&key, fn, computeSkipIfNotFound)
 	return swapped
 }
 
@@ -504,7 +509,7 @@ func (m *Map[K, V]) CompareAndDelete(key K, old V) (deleted bool) {
 			}
 		}
 	}
-	m.compute(&key, unsafe.Pointer(&fn), computeSkipIfNotFound)
+	m.computeEntry(&key, fn, computeSkipIfNotFound)
 	return deleted
 }
 
@@ -539,12 +544,19 @@ func (m *Map[K, V]) Compute(
 	key K,
 	fn func(e *MapEntry[K, V]),
 ) (actual V, loaded bool) {
-	return m.compute(&key, unsafe.Pointer(&fn), computeInit)
+	return m.computeEntry(&key, fn, computeInit)
+}
+
+// Keep the callback separate from values stored in heap entries so a caller
+// can keep a read-only closure on its stack.
+func (m *Map[K, V]) computeEntry(key *K, fn func(*MapEntry[K, V]), flags computeFlags) (V, bool) {
+	return m.compute(key, nil, fn, flags)
 }
 
 func (m *Map[K, V]) compute(
 	key *K,
-	val unsafe.Pointer, // *V or func(e *MapEntry[K, V])
+	val *V,
+	fn func(*MapEntry[K, V]),
 	flags computeFlags,
 ) (actual V, loaded bool) {
 	table := (*mapTable)(loadPtr(&m.table))
@@ -572,7 +584,8 @@ func (m *Map[K, V]) compute(
 	root := table.buckets.At(idx)
 
 	// Fast path: lock-free read
-	if flags&(computeSkipIfFound|computeSkipIfNotFound|computeUsesValue) != 0 {
+	canReturnEqual := flags&computeUsesValue != 0 && val != nil && m.canDedup
+	if flags&(computeSkipIfFound|computeSkipIfNotFound) != 0 || canReturnEqual {
 		b := root
 		for {
 			meta := loadUint64(&b.meta)
@@ -585,15 +598,11 @@ func (m *Map[K, V]) compute(
 							if flags&computeSkipIfFound != 0 {
 								return e.val, true
 							}
-							if flags&computeUsesValue != 0 {
-								if val != nil {
-									if m.valEqual != nil && m.valEqual(
-										noescape(unsafe.Pointer(&e.val)),
-										noescape(val),
-									) {
-										return e.val, true
-									}
-								}
+							if canReturnEqual && m.valEqual(
+								noescape(unsafe.Pointer(&e.val)),
+								noescape(unsafe.Pointer(val)),
+							) {
+								return e.val, true
 							}
 							goto slowPath
 						}
@@ -603,15 +612,11 @@ func (m *Map[K, V]) compute(
 							if flags&computeSkipIfFound != 0 {
 								return e.val, true
 							}
-							if flags&computeUsesValue != 0 {
-								if val != nil {
-									if m.valEqual != nil && m.valEqual(
-										noescape(unsafe.Pointer(&e.val)),
-										noescape(val),
-									) {
-										return e.val, true
-									}
-								}
+							if canReturnEqual && m.valEqual(
+								noescape(unsafe.Pointer(&e.val)),
+								noescape(unsafe.Pointer(val)),
+							) {
+								return e.val, true
 							}
 							goto slowPath
 						}
@@ -716,7 +721,7 @@ findLoop:
 	if flags == computeInit|computeSkipIfFound|computeUsesValue { //nolint:staticcheck
 		// LoadOrStore
 		if !it.loaded {
-			it.entry.val = *(*V)(val)
+			it.entry.val = *val
 			it.op = updateOp
 			retV = it.entry.val
 		}
@@ -724,7 +729,7 @@ findLoop:
 		if it.loaded {
 			if val != nil {
 				// LoadAndUpdate
-				it.entry.val = *(*V)(val)
+				it.entry.val = *val
 				it.op = updateOp
 			} else {
 				// LoadAndDelete, Delete
@@ -733,11 +738,11 @@ findLoop:
 		}
 	} else if flags == computeInit|computeUsesValue {
 		// Swap, Store
-		it.entry.val = *(*V)(val)
+		it.entry.val = *val
 		it.op = updateOp
 	} else {
 		// Compute, LoadOrStoreFn, CompareAnd...
-		(*(*func(e *MapEntry[K, V]))(val))(noEscape(&it))
+		fn(noEscape(&it))
 		retV = it.entry.val
 	}
 
@@ -1148,6 +1153,7 @@ func (m *Map[K, V]) CloneTo(clone *Map[K, V]) {
 	clone.seed = m.seed
 	clone.keyHash = m.keyHash
 	clone.valEqual = m.valEqual
+	clone.canDedup = m.canDedup
 	clone.minLen = m.minLen
 	newLen := calcTableLen(int(table.size.Value(0)))
 	newTable := newMapTable(newLen, maxProcs())

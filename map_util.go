@@ -459,6 +459,31 @@ type (
 	EqualFunc func(ptr unsafe.Pointer, other unsafe.Pointer) bool
 )
 
+// A type containing an interface can have a Go equality function that panics
+// for particular dynamic values. Ordinary writes may only use it for dedup
+// when every value of the type is safe to compare, or the caller supplies
+// an equality function.
+func canDedupValue[V any](equal, custom EqualFunc) bool {
+	return custom != nil || (equal != nil && !containsInterface(reflect.TypeFor[V]()))
+}
+
+func containsInterface(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Interface:
+		return true
+	case reflect.Array:
+		return t.Len() != 0 && containsInterface(t.Elem())
+	case reflect.Struct:
+		for i := range t.NumField() {
+			f := t.Field(i)
+			if f.Name != "_" && containsInterface(f.Type) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 //go:nosplit
 func defaultHasher[K comparable, V any]() (
 	keyHash HashFunc,

@@ -105,6 +105,7 @@ type V28Map[K comparable, V any] struct {
 	table     atomic.Pointer[v28Table[K, V]]
 	initState atomic.Uint32
 	intKey    bool
+	canDedup  bool
 	seed      uintptr
 	keyHash   HashFunc
 	valEqual  EqualFunc
@@ -186,6 +187,7 @@ func (m *V28Map[K, V]) init(cfg *MapConfig) {
 	if cfg.valEqual != nil {
 		m.valEqual = cfg.valEqual
 	}
+	m.canDedup = canDedupValue[V](m.valEqual, cfg.valEqual)
 	m.seed = uintptr(rand.Uint64())
 	m.minLen = v28CalcBucketLen(cfg.capacity)
 	m.table.Store(newV28Table[K, V](m.minLen))
@@ -581,7 +583,7 @@ func (m *V28Map[K, V]) storeIn(
 				if onlyIfAbsent {
 					return v28OK, v, true, false
 				}
-				if v28EnableDedupVal && m.valEqual != nil && m.valEqual(noescape(unsafe.Pointer(&v)), noescape(unsafe.Pointer(val))) {
+				if v28EnableDedupVal && m.canDedup && m.valEqual(noescape(unsafe.Pointer(&v)), noescape(unsafe.Pointer(val))) {
 					return v28OK, v, true, false
 				}
 				ctrl, status := v28BeginWriteWithCtrl(b, ctrl)
@@ -686,7 +688,7 @@ func (m *V28Map[K, V]) updateIn(
 				if onlyIfAbsent {
 					return v28OK, previous, true
 				}
-				if v28EnableDedupVal && m.valEqual != nil && m.valEqual(noescape(unsafe.Pointer(&previous)), noescape(unsafe.Pointer(val))) {
+				if v28EnableDedupVal && m.canDedup && m.valEqual(noescape(unsafe.Pointer(&previous)), noescape(unsafe.Pointer(val))) {
 					return v28OK, previous, true
 				}
 				ctrl, status := v28BeginWriteWithCtrl(b, ctrl)

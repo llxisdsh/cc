@@ -89,6 +89,7 @@ type OFHTMap[K comparable, V any] struct {
 	table     atomic.Pointer[ofhtTable[K, V]]
 	initState atomic.Uint32
 	intKey    bool
+	canDedup  bool
 	seed      uintptr
 	keyHash   HashFunc
 	valEqual  EqualFunc
@@ -190,6 +191,7 @@ func (m *OFHTMap[K, V]) init(cfg *MapConfig) {
 	if cfg.valEqual != nil {
 		m.valEqual = cfg.valEqual
 	}
+	m.canDedup = canDedupValue[V](m.valEqual, cfg.valEqual)
 
 	m.seed = uintptr(rand.Uint64())
 	m.minLen = ofhtCalcSlotLen(cfg.capacity)
@@ -578,7 +580,7 @@ func (m *OFHTMap[K, V]) storeInto(
 				return ofhtStoreOK, v, true
 			}
 			if ofhtEnableDedupVal {
-				if m.valEqual != nil && m.valEqual(noescape(unsafe.Pointer(&v)), noescape(unsafe.Pointer(val))) {
+				if m.canDedup && m.valEqual(noescape(unsafe.Pointer(&v)), noescape(unsafe.Pointer(val))) {
 					return ofhtStoreOK, v, true
 				}
 			}
@@ -668,7 +670,7 @@ func (m *OFHTMap[K, V]) loadAndUpdateIn(
 				continue
 			}
 			if ofhtEnableDedupVal {
-				if m.valEqual != nil && m.valEqual(noescape(unsafe.Pointer(&prev)), noescape(unsafe.Pointer(val))) {
+				if m.canDedup && m.valEqual(noescape(unsafe.Pointer(&prev)), noescape(unsafe.Pointer(val))) {
 					return ofhtStoreOK, prev, true
 				}
 			}

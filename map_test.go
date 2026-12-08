@@ -258,6 +258,32 @@ func TestMap_InterfaceKey(t *testing.T) {
 	}
 }
 
+func TestMapReadOnlyCallbackAllocations(t *testing.T) {
+	m := NewMap[string, string]()
+	m.Store("hit", "v")
+	f := NewFunnelMap[string, string]()
+	f.Store("hit", "v")
+	for name, run := range map[string]func(){
+		"LoadOrStoreFn hit":     func() { m.LoadOrStoreFn("hit", func() string { return "w" }) },
+		"CompareAndSwap miss":   func() { m.CompareAndSwap("absent", "v", "w") },
+		"CompareAndDelete miss": func() { m.CompareAndDelete("absent", "v") },
+		"Compute capture": func() {
+			var value string
+			m.Compute("hit", func(e *MapEntry[string, string]) { value = e.Value() })
+			if value != "v" {
+				t.Fatal("unexpected value")
+			}
+		},
+		"FunnelMap CompareAndSwap miss": func() { f.CompareAndSwap("absent", "v", "w") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+				t.Errorf("read-only path allocated %v times per call", allocs)
+			}
+		})
+	}
+}
+
 func TestMap_Compute_Basic(t *testing.T) {
 	m := NewMap[string, int]()
 
@@ -3092,6 +3118,42 @@ func TestMap_EmptyStringKey(t *testing.T) {
 	}
 	if v != "foobar" {
 		t.Fatalf("value does not match: %v", v)
+	}
+}
+
+func TestMapOrdinaryWritesWithInterfaceValues(t *testing.T) {
+	testInterfaceValueWrites[any](t, []int{1}, []int{2})
+	type record struct{ Fields [1]any }
+	testInterfaceValueWrites(t, record{[1]any{[]int{1}}}, record{[1]any{[]int{2}}})
+}
+
+func testInterfaceValueWrites[V any](t *testing.T, a, b V) {
+	t.Helper()
+	type writable interface {
+		Store(int, V)
+		Load(int) (V, bool)
+		LoadAndUpdate(int, V) (V, bool)
+	}
+	for name, m := range map[string]writable{
+		"Map": NewMap[int, V](), "FlatMap": NewFlatMap[int, V](),
+		"FunnelMap": NewFunnelMap[int, V](), "DWHTMap": NewDWHTMap[int, V](),
+		"OFHTMap": NewOFHTMap[int, V](), "V28Map": NewV28Map[int, V](),
+	} {
+		t.Run(name, func(t *testing.T) {
+			m.Store(1, a)
+			m.Store(1, b)
+			if prev, ok := m.LoadAndUpdate(1, a); !ok || !reflect.DeepEqual(prev, b) {
+				t.Fatalf("LoadAndUpdate=(%v, %v), want (%v, true)", prev, ok, b)
+			}
+			if v, ok := m.Load(1); !ok || !reflect.DeepEqual(v, a) {
+				t.Fatalf("Load=(%v, %v), want (%v, true)", v, ok, a)
+			}
+			if s, ok := m.(interface{ Swap(int, V) (V, bool) }); ok {
+				if prev, ok := s.Swap(1, b); !ok || !reflect.DeepEqual(prev, a) {
+					t.Fatalf("Swap=(%v, %v), want (%v, true)", prev, ok, a)
+				}
+			}
+		})
 	}
 }
 

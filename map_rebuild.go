@@ -1,9 +1,5 @@
 package cc
 
-import (
-	"unsafe"
-)
-
 // MapRebuild provides access to map operations during a rebuild.
 // It delegates operations to the map currently being rebuilt.
 // All operations on this struct ignore the rebuild hint (assuming the caller holds the rebuild lock).
@@ -107,9 +103,9 @@ func (m *MapRebuild[K, V]) Compute(
 	fn func(e *MapEntry[K, V]),
 ) (actual V, loaded bool) {
 	if m.m != nil {
-		return m.m.compute(&key, unsafe.Pointer(&fn), computeInit|computeIgnoreHint)
+		return m.m.computeEntry(&key, fn, computeInit|computeIgnoreHint)
 	}
-	return m.f.compute(&key, unsafe.Pointer(&fn), computeInit|computeIgnoreHint)
+	return m.f.computeEntry(&key, fn, computeInit|computeIgnoreHint)
 }
 
 // Range calls f sequentially for each key and value present in the map.

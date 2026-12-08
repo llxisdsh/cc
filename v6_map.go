@@ -133,6 +133,7 @@ type V6Map[K comparable, V any] struct {
 	rs        atomic.Pointer[v6RebuildState]
 	initState atomic.Uint32
 	intKey    bool
+	canDedup  bool
 	seed      uintptr
 	keyHash   HashFunc
 	valEqual  EqualFunc
@@ -246,6 +247,7 @@ func (m *V6Map[K, V]) init(cfg *MapConfig) {
 	if cfg.valEqual != nil {
 		m.valEqual = cfg.valEqual
 	}
+	m.canDedup = canDedupValue[V](m.valEqual, cfg.valEqual)
 	m.seed = uintptr(rand.Uint64())
 	m.minLen = v6CalcBucketLen(cfg.capacity)
 	m.table.Store(newV6Table[K, V](m.minLen))
@@ -323,7 +325,7 @@ func (m *V6Map[K, V]) LoadOrStoreFn(
 		}
 		e.Update(valueFn())
 	}
-	return m.compute(&key, unsafe.Pointer(&fn), computeInit|computeSkipIfFound)
+	return m.computeEntry(&key, fn, computeInit|computeSkipIfFound)
 }
 
 // Swap stores value for key and returns the previous value if any.
@@ -373,7 +375,7 @@ func (m *V6Map[K, V]) CompareAndSwap(key K, old V, new V) (swapped bool) {
 			}
 		}
 	}
-	m.compute(&key, unsafe.Pointer(&fn), computeSkipIfNotFound)
+	m.computeEntry(&key, fn, computeSkipIfNotFound)
 	return swapped
 }
 
@@ -397,7 +399,7 @@ func (m *V6Map[K, V]) CompareAndDelete(key K, old V) (deleted bool) {
 			}
 		}
 	}
-	m.compute(&key, unsafe.Pointer(&fn), computeSkipIfNotFound)
+	m.computeEntry(&key, fn, computeSkipIfNotFound)
 	return deleted
 }
 
@@ -422,14 +424,12 @@ func (m *V6Map[K, V]) CompareAndDelete(key K, old V) (deleted bool) {
 //   - actual: the current value in the map after the operation
 //   - loaded: true if the key existed before the operation
 func (m *V6Map[K, V]) Compute(key K, fn func(e *MapEntry[K, V])) (actual V, loaded bool) {
-	return m.compute(&key, unsafe.Pointer(&fn), computeInit)
+	return m.computeEntry(&key, fn, computeInit)
 }
 
-// compute adapts Map.compute's shape so MapRebuild can dispatch to either
-// implementation under both build tags. val must be a *func(e *MapEntry[K, V]).
-func (m *V6Map[K, V]) compute(
+func (m *V6Map[K, V]) computeEntry(
 	key *K,
-	val unsafe.Pointer, // *func(e *MapEntry[K, V])
+	fn func(*MapEntry[K, V]),
 	flags computeFlags,
 ) (actual V, loaded bool) {
 	table := m.table.Load()
@@ -445,7 +445,6 @@ func (m *V6Map[K, V]) compute(
 	} else {
 		hash = m.keyHash(noescape(unsafe.Pointer(key)), m.seed)
 	}
-	fn := *(*func(e *MapEntry[K, V]))(val)
 	for {
 		if flags&computeIgnoreHint == 0 {
 			if rs := m.rs.Load(); rs != nil {
@@ -928,7 +927,7 @@ func (m *V6Map[K, V]) storeIn(
 				if onlyIfAbsent {
 					return v6OK, e.val, true, false
 				}
-				if v6EnableDedupVal && m.valEqual != nil &&
+				if v6EnableDedupVal && m.canDedup &&
 					m.valEqual(noescape(unsafe.Pointer(&e.val)), noescape(unsafe.Pointer(val))) {
 					return v6OK, e.val, true, false
 				}
@@ -1033,7 +1032,7 @@ func (m *V6Map[K, V]) updateIn(
 				if onlyIfAbsent {
 					return v6OK, e.val, true
 				}
-				if v6EnableDedupVal && m.valEqual != nil &&
+				if v6EnableDedupVal && m.canDedup &&
 					m.valEqual(noescape(unsafe.Pointer(&e.val)), noescape(unsafe.Pointer(val))) {
 					return v6OK, e.val, true
 				}
@@ -1452,6 +1451,7 @@ func (m *V6Map[K, V]) CloneTo(clone *V6Map[K, V]) {
 	clone.seed = m.seed
 	clone.keyHash = m.keyHash
 	clone.valEqual = m.valEqual
+	clone.canDedup = m.canDedup
 	clone.minLen = m.minLen
 	occupied := int(table.size.Value(v6CntOccupied))
 	tombstones := int(table.size.Value(v6CntTombstones))

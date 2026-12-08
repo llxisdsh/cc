@@ -91,6 +91,7 @@ type DWHTMap[K comparable, V any] struct {
 	table     atomic.Pointer[dwhtTable[K, V]]
 	initState atomic.Uint32
 	intKey    bool
+	canDedup  bool
 	seed      uintptr
 	keyHash   HashFunc
 	valEqual  EqualFunc
@@ -229,6 +230,7 @@ func (m *DWHTMap[K, V]) init(cfg *MapConfig) {
 	if cfg.valEqual != nil {
 		m.valEqual = cfg.valEqual
 	}
+	m.canDedup = canDedupValue[V](m.valEqual, cfg.valEqual)
 
 	m.seed = uintptr(rand.Uint64())
 	m.minLen = dwhtCalcSlotLen(cfg.capacity)
@@ -594,7 +596,7 @@ func (m *DWHTMap[K, V]) storeInto(
 				return dwhtStoreOK, e.val, true
 			}
 			if dwhtEnableDedupVal {
-				if m.valEqual != nil && m.valEqual(noescape(unsafe.Pointer(&e.val)), noescape(unsafe.Pointer(val))) {
+				if m.canDedup && m.valEqual(noescape(unsafe.Pointer(&e.val)), noescape(unsafe.Pointer(val))) {
 					return dwhtStoreOK, e.val, true
 				}
 			}
@@ -682,7 +684,7 @@ func (m *DWHTMap[K, V]) loadAndUpdateIn(
 				continue
 			}
 			if dwhtEnableDedupVal {
-				if m.valEqual != nil && m.valEqual(noescape(unsafe.Pointer(&e.val)), noescape(unsafe.Pointer(val))) {
+				if m.canDedup && m.valEqual(noescape(unsafe.Pointer(&e.val)), noescape(unsafe.Pointer(val))) {
 					return dwhtStoreOK, e.val, true
 				}
 			}
