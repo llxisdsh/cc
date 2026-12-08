@@ -33,9 +33,9 @@ func (g *TicketLockGroup[K]) Lock(k K) {
 		val := e.Value()
 		if val == nil {
 			val = &lockGroupEntry{}
+			e.Update(val)
 		}
 		val.ref++
-		e.Update(val)
 	})
 	v.mu.Lock()
 }

@@ -68,3 +68,23 @@ func TestRWLockGroup_RefCounting(t *testing.T) {
 		t.Fatal("Entry should be auto-deleted after RUnlock (ref=0)")
 	}
 }
+
+func TestLockGroupsReuseActiveEntry(t *testing.T) {
+	var rw RWLockGroup[int]
+	rw.RLock(1)
+	defer rw.RUnlock(1)
+	var ticket TicketLockGroup[int]
+	// Keep a reference as a registered waiter would between selecting its
+	// per-key lock and acquiring it. A second caller can acquire it first.
+	ticket.m.Store(1, &lockGroupEntry{ref: 1})
+	for name, run := range map[string]func(){
+		"reader": func() { rw.RLock(1); rw.RUnlock(1) },
+		"ticket": func() { ticket.Lock(1); ticket.Unlock(1) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			if n := testing.AllocsPerRun(100, run); n != 0 {
+				t.Fatalf("acquiring an existing per-key lock allocated %v times", n)
+			}
+		})
+	}
+}

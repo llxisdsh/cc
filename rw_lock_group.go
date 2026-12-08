@@ -37,9 +37,9 @@ func (g *RWLockGroup[K]) Lock(k K) {
 		val := e.Value()
 		if val == nil {
 			val = &rwLockGroupEntry{}
+			e.Update(val)
 		}
 		val.ref++
-		e.Update(val)
 	})
 	v.mu.Lock()
 }
@@ -70,9 +70,9 @@ func (g *RWLockGroup[K]) RLock(k K) {
 		val := e.Value()
 		if val == nil {
 			val = &rwLockGroupEntry{}
+			e.Update(val)
 		}
 		val.ref++
-		e.Update(val)
 	})
 	v.mu.RLock()
 }
