@@ -46,7 +46,7 @@ func TestOnceGroup_DoDuplicates(t *testing.T) {
 	}
 	close(start)
 
-	// Give all goroutines ample time to hit LoadOrStore before we release fn.
+	// Give all goroutines ample time to join the primary before we release fn.
 	// This prevents a premature deletion of the key which would cause a new
 	// fn execution and a duplicate call on slow/heavily loaded machines.
 	time.Sleep(100 * time.Millisecond)
@@ -204,7 +204,7 @@ func TestOnceGroup_Do_Panic(t *testing.T) {
 		}()
 	}
 	close(start)
-	// Give all goroutines ample time to hit LoadOrStore before we panic.
+	// Give all goroutines ample time to join the primary before we panic.
 	time.Sleep(50 * time.Millisecond)
 	close(fnBlock)
 	wg.Wait()
@@ -238,7 +238,7 @@ func TestOnceGroup_Do_Goexit(t *testing.T) {
 		}()
 	}
 	close(start)
-	// Give all goroutines ample time to hit LoadOrStore before we exit.
+	// Give all goroutines ample time to join the primary before we exit.
 	time.Sleep(50 * time.Millisecond)
 	close(fnBlock)
 	wg.Wait()
@@ -259,6 +259,65 @@ type (
 
 func (err *errValue) Error() string {
 	return "error value"
+}
+
+func TestOnceGroupReturnsRecoveredErrors(t *testing.T) {
+	var g OnceGroup[string, int]
+	caught := func() (err error) {
+		defer func() { err = recover().(error) }()
+		_, _, _ = g.Do("nested", func() (int, error) { panic("nested failure") })
+		return nil
+	}()
+	for _, want := range []error{caught, fmt.Errorf("nested call: %w", caught)} {
+		// The outer callback returns normally, even though its error came
+		// from recovering a panic in a different OnceGroup call.
+		v, err, _ := g.Do("outer", func() (int, error) { return 42, want })
+		if v != 42 || err != want {
+			t.Fatalf("Do returned (%d, %v), want original error", v, err)
+		}
+		result := <-g.DoChan("outer", func() (int, error) { return 42, want })
+		if result.Val != 42 || result.Err != want {
+			t.Fatalf("DoChan returned (%d, %v), want original error", result.Val, result.Err)
+		}
+	}
+}
+
+type onceGroupMatchingError struct{}
+
+func (onceGroupMatchingError) Error() string { return "ordinary error" }
+func (onceGroupMatchingError) Is(error) bool { return true }
+
+func TestOnceGroupDeliversOrdinaryErrorToWaiter(t *testing.T) {
+	var g OnceGroup[int, int]
+	var waiter <-chan OnceGroupResult[int]
+	want := onceGroupMatchingError{}
+	_, _, shared := g.Do(1, func() (int, error) {
+		waiter = g.DoChan(1, func() (int, error) {
+			t.Error("duplicate ran its own callback")
+			return 0, nil
+		})
+		return 42, want
+	})
+	select {
+	case got := <-waiter:
+		if !shared || !got.Shared || got.Val != 42 || got.Err != want {
+			t.Fatalf("shared = %t, waiter received %+v", shared, got)
+		}
+	default:
+		t.Fatal("callback returned but its waiter received no result")
+	}
+}
+
+func TestOnceGroupPropagatesLegacyNilPanic(t *testing.T) {
+	t.Setenv("GODEBUG", "panicnil=1")
+	defer func() {
+		err, ok := recover().(*panicError)
+		if !ok || err.value != nil {
+			t.Errorf("expected to recover the callback's nil panic, got %v", err)
+		}
+	}()
+	var g OnceGroup[int, int]
+	_, _, _ = g.Do(1, func() (int, error) { panic(nil) })
 }
 
 func TestPanicErrorUnwrap(t *testing.T) {
@@ -656,4 +715,29 @@ func ExampleGroup() {
 	// Shared: true
 	// EqualFunc results: true
 	// OnceGroupResult: func 1
+}
+
+func TestOnceGroupSharedAgreesForSameExecution(t *testing.T) {
+	var g OnceGroup[int, int]
+	type result struct {
+		value  int
+		shared bool
+	}
+	for range 2000 {
+		start := make(chan struct{})
+		out := make(chan result, 2)
+		for id := range 2 {
+			go func() {
+				<-start
+				v, _, shared := g.Do(1, func() (int, error) { return id, nil })
+				out <- result{v, shared}
+			}()
+		}
+		close(start)
+		a, b := <-out, <-out
+		// Distinct return values identify distinct executions.
+		if want := a.value == b.value; a.shared != want || b.shared != want {
+			t.Fatalf("two callers got %+v and %+v, want shared=%v", a, b, want)
+		}
+	}
 }

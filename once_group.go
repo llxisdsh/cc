@@ -2,11 +2,9 @@ package cc
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"runtime"
 	"runtime/debug"
-	"sync/atomic"
 )
 
 // OnceGroupResult holds the results of Do, so they can be passed on a channel.
@@ -18,11 +16,12 @@ type OnceGroupResult[V any] struct {
 
 // call represents an in-flight or completed OnceGroup.Do call
 type call[V any] struct {
-	latch Latch
-	val   V
-	err   error
-	dups  int32
-	chans []chan<- OnceGroupResult[V]
+	latch    Latch
+	val      V
+	err      error
+	shared   bool
+	returned bool // fn returned a result, including an ordinary error.
+	chans    []chan<- OnceGroupResult[V]
 }
 
 // OnceGroup represents a class of work and forms a namespace in
@@ -49,17 +48,13 @@ func (g *OnceGroup[K, V]) Do(
 	key K,
 	fn func() (V, error),
 ) (V, error, bool) {
-	primary := &call[V]{}
-	c, loaded := g.m.LoadOrStore(key, primary)
+	c, loaded := g.join(key, nil)
 	if loaded {
-		// mark duplication under lock to ensure shared=true visibility
-		atomic.AddInt32(&c.dups, 1)
-
 		c.latch.Wait()
-		var e *panicError
-		if errors.As(c.err, &e) {
-			panicOnceGroup(e)
-		} else if errors.Is(c.err, errGoexit) {
+		if !c.returned {
+			if e, ok := c.err.(*panicError); ok {
+				panicOnceGroup(e)
+			}
 			runtime.Goexit()
 		}
 		return c.val, c.err, true
@@ -67,8 +62,7 @@ func (g *OnceGroup[K, V]) Do(
 
 	// Primary executes with panic/Goexit semantics compatible with x/sync/singleflight.
 	g.doCall(c, key, fn)
-	shared := atomic.LoadInt32(&c.dups) > 0 || len(c.chans) > 1
-	return c.val, c.err, shared
+	return c.val, c.err, c.shared
 }
 
 // DoChan is like Do but returns a channel that will receive the
@@ -88,31 +82,28 @@ func (g *OnceGroup[K, V]) DoChan(
 	fn func() (V, error),
 ) <-chan OnceGroupResult[V] {
 	ch := make(chan OnceGroupResult[V], 1)
-	c0 := &call[V]{
-		chans: []chan<- OnceGroupResult[V]{ch},
+	c, loaded := g.join(key, ch)
+	if !loaded {
+		go g.doCall(c, key, fn)
 	}
-	c, loaded := g.m.LoadOrStore(key, c0)
-	if loaded {
-		// Mark duplication for shared flag visibility
-		atomic.AddInt32(&c.dups, 1)
-		go func(c *call[V], ch chan<- OnceGroupResult[V]) {
-			c.latch.Wait()
-			var e *panicError
-			switch {
-			case errors.As(c.err, &e):
-				go panicOnceGroup(e)
-				select {}
-			case errors.Is(c.err, errGoexit):
-				return
-			default:
-				shared := atomic.LoadInt32(&c.dups) > 0 || len(c.chans) > 1
-				ch <- OnceGroupResult[V]{Val: c.val, Err: c.err, Shared: shared}
-			}
-		}(c, ch)
-		return ch
-	}
-	go g.doCall(c, key, fn)
 	return ch
+}
+
+// Register waiters under the same key lock that removes the completed call.
+// Once removed (or forgotten), the waiter list and shared flag are final.
+func (g *OnceGroup[K, V]) join(key K, ch chan<- OnceGroupResult[V]) (*call[V], bool) {
+	return g.m.Compute(key, func(e *MapEntry[K, *call[V]]) {
+		c := e.Value()
+		if e.Loaded() {
+			c.shared = true
+		} else {
+			c = new(call[V])
+			e.Update(c)
+		}
+		if ch != nil {
+			c.chans = append(c.chans, ch)
+		}
+	})
 }
 
 // Forget tells the group to stop tracking a key. Future calls
@@ -128,7 +119,7 @@ func (g *OnceGroup[K, V]) ForgetUnshared(key K) bool {
 	_, _ = g.m.Compute(
 		key,
 		func(it *MapEntry[K, *call[V]]) {
-			if it.Loaded() && atomic.LoadInt32(&it.Value().dups) == 0 {
+			if it.Loaded() && !it.Value().shared {
 				it.Delete()
 				deleted = true
 			}
@@ -143,80 +134,46 @@ func (g *OnceGroup[K, V]) doCall(
 	key K,
 	fn func() (V, error),
 ) {
-	normalReturn := false
-	recovered := false
-
 	defer func() {
-		// Mark Goexit if the goroutine terminated without normal return
-		// and without a recovered panic.
-		if !normalReturn && !recovered {
-			c.err = errGoexit
-		}
-
-		// 1. Remove key from map FIRST, before signaling completion.
-		//    This eliminates the race window where a new caller could see
-		//    a completed-but-not-yet-deleted call via LoadOrStore.
-		var chs []chan<- OnceGroupResult[V]
-		_, _ = g.m.Compute(
-			key,
-			func(it *MapEntry[K, *call[V]]) {
-				if it.Loaded() && it.Value() == c {
-					chs = append(chs, it.Value().chans...)
-					it.Delete()
-				}
-			},
-		)
-		if len(chs) == 0 {
-			chs = c.chans
-		}
-
-		// 2. Signal completion AFTER key removal.
-		//    Do() duplicates blocked on latch.Wait() will wake up and
-		//    read c.val/c.err which are already set above.
+		// Unregister before waking waiters. Forget may have installed
+		// another call for this key while fn was running.
+		g.m.Compute(key, func(it *MapEntry[K, *call[V]]) {
+			if it.Loaded() && it.Value() == c {
+				it.Delete()
+			}
+		})
 		c.latch.Open()
-
-		// 3. Handle panic/goexit/normal for DoChan channels.
-		var e *panicError
-		switch {
-		case errors.As(c.err, &e):
-			// Match x/sync: ensure panic is unrecoverable and visible.
-			if len(chs) > 0 {
-				//goland:noinspection All
-				go panicOnceGroup(e)
-				select {}
-			} else {
+		if !c.returned {
+			if e, ok := c.err.(*panicError); ok {
+				if len(c.chans) > 0 {
+					go panicOnceGroup(e)
+					select {}
+				}
 				panicOnceGroup(e)
 			}
-		case errors.Is(c.err, errGoexit):
-			// Primary goroutine already Goexit'ed; nothing to do here.
-		default:
-			// Normal return: notify DoChan waiters.
-			shared := atomic.LoadInt32(&c.dups) > 0 || len(c.chans) > 1
-			for _, ch := range chs {
-				ch <- OnceGroupResult[V]{Val: c.val, Err: c.err, Shared: shared}
-			}
+			return // runtime.Goexit is already unwinding the primary.
+		}
+		for _, ch := range c.chans {
+			ch <- OnceGroupResult[V]{Val: c.val, Err: c.err, Shared: c.shared}
 		}
 	}()
 
-	// Distinguish panic from Goexit via double-defer with inner wrapper,
-	// matching the structure of the official implementation.
+	// A recovered panic returns from the inner call, even with panicnil=1.
+	// Goexit unwinds straight to the outer defer and publishes no result.
+	var panicErr error
 	func() {
 		defer func() {
-			if !normalReturn {
-				// Only recover when not a normal return, so we can
-				// differentiate panic vs Goexit.
-				if r := recover(); r != nil {
-					c.err = newPanicError(r)
-				}
+			if !c.returned {
+				panicErr = newPanicError(recover())
 			}
 		}()
 
 		c.val, c.err = fn()
-		normalReturn = true
+		c.returned = true
 	}()
 
-	if !normalReturn {
-		recovered = true
+	if !c.returned {
+		c.err = panicErr
 	}
 }
 
@@ -253,8 +210,6 @@ func newPanicError(v any) error {
 	}
 	return &panicError{value: v, stack: stack}
 }
-
-var errGoexit = errors.New("runtime.Goexit was called")
 
 //go:noinline
 func panicOnceGroup(e *panicError) {
