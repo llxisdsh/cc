@@ -601,3 +601,38 @@ func TestDWHTMapLongProbeLimitConcurrentBadHashMixed(t *testing.T) {
 		}
 	}
 }
+
+func TestDWHTMapReadersNeverPublishTombstoneValue(t *testing.T) {
+	m := NewDWHTMap[int, int]()
+	done := make(chan struct{})
+	var readers sync.WaitGroup
+	for range 2 {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if v, ok := m.Load(1); ok && v != 42 {
+					t.Errorf("Load returned tombstone value %d", v)
+					return
+				}
+				m.Range(func(_ int, v int) bool {
+					if v != 42 {
+						t.Errorf("Range returned tombstone value %d", v)
+					}
+					return false
+				})
+			}
+		}()
+	}
+	for range 20000 {
+		m.Store(1, 42)
+		m.Delete(1)
+	}
+	close(done)
+	readers.Wait()
+}

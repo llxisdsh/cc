@@ -138,6 +138,16 @@ type dwhtSlotView struct {
 	entry unsafe.Pointer
 }
 
+// A delete replaces a full entry's pointer with a zero-valued tombstone.
+// Only return a payload observed under one version of the control word.
+func (slot *dwhtSlotView) fullEntry(ctrl uint64) unsafe.Pointer {
+	entry := atomic.LoadPointer(&slot.entry)
+	if atomic.LoadUint64(&slot.ctrl) != ctrl {
+		return nil
+	}
+	return entry
+}
+
 const dwhtSlotBytes = unsafe.Sizeof(dwhtSlotView{})
 
 var (
@@ -262,8 +272,9 @@ func (m *DWHTMap[K, V]) Load(key K) (value V, ok bool) {
 			if dwhtCtrlH2(ctrl) != h {
 				continue
 			}
-			entryPtr := atomic.LoadPointer(&slot.entry)
+			entryPtr := slot.fullEntry(ctrl)
 			if entryPtr == nil {
+				probe--
 				continue
 			}
 			entry := (*dwhtEntry[K, V])(entryPtr)
@@ -505,8 +516,9 @@ func (m *DWHTMap[K, V]) Range(yield func(K, V) bool) {
 		if dwhtCtrlState(ctrl) != dwhtStateFull {
 			continue
 		}
-		entryPtr := atomic.LoadPointer(&slot.entry)
+		entryPtr := slot.fullEntry(ctrl)
 		if entryPtr == nil {
+			i--
 			continue
 		}
 		entry := (*dwhtEntry[K, V])(entryPtr)
@@ -584,8 +596,9 @@ func (m *DWHTMap[K, V]) storeInto(
 			if dwhtCtrlH2(ctrl) != h {
 				continue
 			}
-			entry := atomic.LoadPointer(&slot.entry)
+			entry := slot.fullEntry(ctrl)
 			if entry == nil {
+				probe--
 				continue
 			}
 			e := (*dwhtEntry[K, V])(entry)
@@ -675,8 +688,9 @@ func (m *DWHTMap[K, V]) loadAndUpdateIn(
 			if dwhtCtrlH2(ctrl) != h {
 				continue
 			}
-			entry := atomic.LoadPointer(&slot.entry)
+			entry := slot.fullEntry(ctrl)
 			if entry == nil {
+				probe--
 				continue
 			}
 			e := (*dwhtEntry[K, V])(entry)
@@ -778,8 +792,9 @@ func (m *DWHTMap[K, V]) compareAndSwapIn(
 			if dwhtCtrlH2(ctrl) != h {
 				continue
 			}
-			entry := atomic.LoadPointer(&slot.entry)
+			entry := slot.fullEntry(ctrl)
 			if entry == nil {
+				probe--
 				continue
 			}
 			e := (*dwhtEntry[K, V])(entry)
@@ -828,8 +843,9 @@ func (m *DWHTMap[K, V]) compareAndDeleteIn(
 			if dwhtCtrlH2(ctrl) != h {
 				continue
 			}
-			entry := atomic.LoadPointer(&slot.entry)
+			entry := slot.fullEntry(ctrl)
 			if entry == nil {
+				probe--
 				continue
 			}
 			e := (*dwhtEntry[K, V])(entry)
