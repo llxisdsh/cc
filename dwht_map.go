@@ -73,8 +73,7 @@ const (
 //     the slot keeps a key-bearing zero-value entry so only the original key may
 //     revive its own tombstone; arbitrary tombstone reuse could hide an equal
 //     key later in the probe sequence. Tombstones count as occupied until resize
-//     copy compacts them away. Resize sizes the next table from live entries, so
-//     tombstone-heavy rebuilds may shrink after compaction.
+//     copy compacts them away. Tombstone-heavy rebuilds can compact at the same capacity.
 //   - Probing is bounded by a per-table probeLimit. Exhausting it triggers a
 //     resize, and the published next-table limit is derived from the largest
 //     probe distance observed during copy.
@@ -926,6 +925,8 @@ func (m *DWHTMap[K, V]) tryResize(old *dwhtTable[K, V], occupied int, hint dwhtR
 				nextLen = min(nextLen<<1, slotLen<<2)
 			}
 
+			// Unfrozen old slots can still fill while we allocate and copy.
+			nextLen = max(nextLen, old.mask+1)
 			newTable := newDWHTTable[K, V](nextLen)
 			old.nextTable.CompareAndSwap(nil, newTable)
 			next = old.nextTable.Load()

@@ -1404,10 +1404,7 @@ func (m *V6Map[K, V]) Shrink() {
 	}
 }
 
-// tryResizeLen resizes to a caller-chosen bucket length. Unlike tryResize,
-// the target length is supplied, but the winner still re-checks the fresh
-// live count so a stale or too-tight target (e.g. Shrink racing inserts)
-// cannot produce a table smaller than the current contents need.
+// tryResizeLen resizes to a caller-chosen bucket length.
 func (m *V6Map[K, V]) tryResizeLen(old *v6Table[K, V], nextLen uintptr) *v6Table[K, V] {
 	if table := m.table.Load(); table != old {
 		return table
@@ -1415,10 +1412,16 @@ func (m *V6Map[K, V]) tryResizeLen(old *v6Table[K, V], nextLen uintptr) *v6Table
 	next := old.nextTable.Load()
 	if next == nil {
 		if old.allocating.CompareAndSwap(0, 1) {
-			occupied := int(old.size.Value(v6CntOccupied))
-			tombstones := int(old.size.Value(v6CntTombstones))
-			live := max(occupied-tombstones, 0)
-			nextLen = max(nextLen, v6CalcBucketLen(live), m.minLen)
+			if nextLen < old.bucketLen() {
+				// Writes may already be inside old buckets. Freeze before
+				// counting so every entry we must copy fits in the new table.
+				live := 0
+				for i := uintptr(0); i < old.bucketLen(); i++ {
+					tags := v6FreezeAndLoadTags(old.buckets.At(i))
+					live += bits.OnesCount64(v6FullBits(tags))
+				}
+				nextLen = max(nextLen, v6CalcBucketLen(live), m.minLen)
+			}
 			next = newV6Table[K, V](nextLen)
 			old.nextTable.Store(next)
 		} else {
@@ -1487,6 +1490,8 @@ func (m *V6Map[K, V]) tryResize(old *v6Table[K, V], occupied int, hint v6ResizeH
 			if aggressive {
 				nextLen = min(nextLen<<1, old.bucketLen()<<2)
 			}
+			// Unfrozen old slots can still fill while we allocate and copy.
+			nextLen = max(nextLen, old.bucketLen())
 			next = newV6Table[K, V](nextLen)
 			old.nextTable.Store(next)
 		} else {

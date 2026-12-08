@@ -636,3 +636,19 @@ func TestDWHTMapReadersNeverPublishTombstoneValue(t *testing.T) {
 	close(done)
 	readers.Wait()
 }
+
+func TestDWHTMapAutomaticCompactionCapacity(t *testing.T) {
+	m := NewDWHTMap[int, int]()
+	const n = 4096
+	for k := range n {
+		m.Store(k, k)
+	}
+	for k := range n {
+		m.Delete(k)
+	}
+	old := m.table.Load()
+	next := m.tryResize(old, int(old.size.Value(dwhtCntOccupied)), dwhtResizeNormal)
+	if got, want := next.mask+1, old.mask+1; got < want || next.size.Value(dwhtCntTombstones) != 0 {
+		t.Fatalf("compaction: %d -> %d, tombstones=%d", want, got, next.size.Value(dwhtCntTombstones))
+	}
+}

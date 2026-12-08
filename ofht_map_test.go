@@ -564,3 +564,19 @@ func TestOFHTMapLongProbeLimitConcurrentBadHashMixed(t *testing.T) {
 		}
 	}
 }
+
+func TestOFHTMapAutomaticCompactionCapacity(t *testing.T) {
+	m := NewOFHTMap[int, int]()
+	const n = 4096
+	for k := range n {
+		m.Store(k, k)
+	}
+	for k := range n {
+		m.Delete(k)
+	}
+	old := m.table.Load()
+	next := m.tryResize(old, int(old.size.Value(ofhtCntOccupied)), ofhtResizeNormal)
+	if got, want := next.mask+1, old.mask+1; got < want || next.size.Value(ofhtCntTombstones) != 0 {
+		t.Fatalf("compaction: %d -> %d, tombstones=%d", want, got, next.size.Value(ofhtCntTombstones))
+	}
+}

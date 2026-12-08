@@ -1269,3 +1269,68 @@ func TestV6MapBucketAndEntryLayout(t *testing.T) {
 		t.Fatalf("entry base = %#x, want %d-byte aligned", entryBase, align)
 	}
 }
+
+func TestV6MapShrinkWithInFlightInserts(t *testing.T) {
+	m := NewFlatMap[int, int](WithKeyHasher(func(k int, _ uintptr) uintptr { return uintptr(k) << 7 }))
+	m.Grow(8192)
+	old := m.table.Load()
+	// One more insert than a minimum-sized table can physically hold.
+	const keys = v6MinBuckets*v6SlotsPerBucket + 1
+	resume := make(chan struct{})
+	var entered, writers sync.WaitGroup
+	entered.Add(keys)
+	writers.Add(keys)
+	for k := range keys {
+		go func() {
+			defer writers.Done()
+			m.Compute(k, func(e *MapEntry[int, int]) {
+				entered.Done()
+				<-resume
+				e.Update(k + 1)
+			})
+		}()
+	}
+	entered.Wait()
+	done := make(chan struct{})
+	go func() { m.Shrink(); close(done) }()
+	waitForCondition(t, func() bool { return old.allocating.Load() != 0 })
+	close(resume)
+	writers.Wait()
+	<-done
+	for k := range keys {
+		if v, ok := m.Load(k); !ok || v != k+1 {
+			t.Fatalf("after Shrink, Load(%d)=(%d, %v)", k, v, ok)
+		}
+	}
+	if got := m.Size(); got != keys {
+		t.Fatalf("after Shrink, Size=%d, want %d", got, keys)
+	}
+}
+
+func TestV6MapAutomaticCompactionKeepsWritableCapacity(t *testing.T) {
+	// Distinct old buckets keep the later writes from reusing any tombstone.
+	m := NewFlatMap[int, int](WithKeyHasher(func(k int, _ uintptr) uintptr { return uintptr(k) << 7 }))
+	m.Grow(8192)
+	old := m.table.Load()
+	const tombs, live = 1024, 512
+	for k := range tombs {
+		m.Store(k, k)
+		m.Delete(k)
+	}
+	// Recreate the gap between a writer observing occupied and winning the
+	// resize. Later inserts fill previously empty slots, leaving the original
+	// tombstones in place. Even twice the minimum capacity cannot fit them.
+	occupied := int(old.size.Value(v6CntOccupied))
+	for k := tombs; k < tombs+live; k++ {
+		m.Store(k, k)
+	}
+	next := m.tryResize(old, occupied, v6ResizeNormal)
+	if next.bucketLen() < old.bucketLen() || next.size.Value(v6CntTombstones) != 0 || m.Size() != live {
+		t.Fatalf("compaction: %d -> %d buckets, %d tombstones, Size=%d", old.bucketLen(), next.bucketLen(), next.size.Value(v6CntTombstones), m.Size())
+	}
+	for k := tombs; k < tombs+live; k++ {
+		if v, ok := m.Load(k); !ok || v != k {
+			t.Fatalf("after compaction, Load(%d)=(%d, %v)", k, v, ok)
+		}
+	}
+}
