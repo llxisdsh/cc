@@ -211,7 +211,7 @@ func (l *SeqLock32) Ready() bool {
 // Copy semantics:
 //   - Reads: On TSO (amd64/386/s390x), plain typed copies are sufficient.
 //     On weak models, uintptr-sized atomic loads are used inside the stable
-//     window when alignment/size permit; otherwise a typed copy is used.
+//     window, including for short or weakly aligned payloads.
 //   - Writes: Always plain typed assignment to preserve GC write barriers
 //     and avoid publishing pointers via uintptr/unsafe stores.
 //
@@ -224,7 +224,7 @@ type SeqLockSlot[T any] struct {
 }
 
 // ReadUnfenced copies the value from the slot.
-// It uses atomic loads on weak memory models if possible to avoid reordering.
+// It uses acquire loads on weak memory models to order payload reads before validation.
 // Must be called within a SeqLock read transaction or under a lock.
 //
 //go:nosplit
@@ -309,6 +309,15 @@ func (slot *SeqLockSlot[T]) ReadUnfenced() (v T) {
 			}
 			return v
 		}
+		// The slot is word-aligned and padded to a whole word. The result
+		// can be smaller or less aligned, so copy only its actual bytes.
+		for off := uintptr(0); off < sz; off += ws {
+			word := atomic.LoadUintptr((*uintptr)(unsafe.Add(unsafe.Pointer(slot), off)))
+			n := min(ws, sz-off)
+			dst := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(&v), off)), n)
+			copy(dst, unsafe.Slice((*byte)(unsafe.Pointer(&word)), n))
+		}
+		return v
 	}
 	return slot.buf
 }

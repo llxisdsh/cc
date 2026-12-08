@@ -735,3 +735,36 @@ func TestSeqlock_UnfencedCopy_PointerStruct_Finalizer_HardPressure(t *testing.T)
 		t.Fatalf("dangling finalized while referenced: %d (triggered=%d)", dangling.Load(), triggered.Load())
 	}
 }
+
+func TestSeqLockSlotShortAndUnalignedPayloads(t *testing.T) {
+	checkSeqLockSlot(t, byte(0xa5))
+	checkSeqLockSlot(t, [3]byte{1, 2, 3})
+	checkSeqLockSlot(t, struct{ A, B uint32 }{0x01234567, 0x89abcdef})
+	checkSeqLockSlot(t, [9]byte{1, 2, 3, 4, 5, 6, 7, 8, 9})
+}
+
+func checkSeqLockSlot[T comparable](t *testing.T, want T) {
+	t.Helper()
+	var sl SeqLock
+	var slot SeqLockSlot[T]
+	SeqLockWrite(&sl, &slot, want)
+	if got := SeqLockRead(&sl, &slot); got != want {
+		t.Fatalf("SeqLockRead(%T)=%v, want %v", want, got, want)
+	}
+	var zero T
+	done := make(chan struct{})
+	go func() {
+		for range 512 {
+			SeqLockWrite(&sl, &slot, zero)
+			SeqLockWrite(&sl, &slot, want)
+		}
+		close(done)
+	}()
+	for range 1024 {
+		if got := SeqLockRead(&sl, &slot); got != zero && got != want {
+			t.Errorf("torn %T payload: %v", want, got)
+			break
+		}
+	}
+	<-done
+}
