@@ -110,8 +110,8 @@ func main() {
         }
     })
 
-    // 6. Rebuild (Atomic transaction)
-    // Safe, Multiple operations as single atomic transaction
+    // 6. Map.Rebuild waits for in-flight writers before running the batch.
+    // Readers can observe each update while other writers wait.
     m.Rebuild(func(r *cc.MapRebuild[string, int]) {
         r.Store("new", 1)
         r.Delete("old")

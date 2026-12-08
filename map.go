@@ -365,6 +365,7 @@ slowPath:
 				newEntry,
 			},
 		}))
+		localSize := int(table.size.Add(0, 1))
 		if lastB == root {
 			root.UnlockWithMeta(loadUint64Fast(&lastB.meta) | opNextMask)
 		} else {
@@ -373,11 +374,10 @@ slowPath:
 		}
 
 		// Check if the table needs to grow
-		localSize := int(table.size.Add(0, 1))
 		if localSize >= table.stripeCap {
 			if loadPtr(&m.rs) == nil {
 				if int(table.size.Value(0)) >= table.growCap {
-					m.tryResize(mapGrowHint, (table.mask+1)<<1)
+					m.tryResize(table, mapGrowHint, automaticResize)
 				}
 			}
 		}
@@ -391,13 +391,13 @@ slowPath:
 	// still nil
 	storePtr(emptyB.At(emptyI), newEntry)
 	newMeta := setByte(emptyM, h2v, emptyI)
+	table.size.Add(0, 1)
 	if emptyB == root {
 		root.UnlockWithMeta(newMeta)
 	} else {
 		storeUint64(&emptyB.meta, newMeta)
 		root.Unlock()
 	}
-	table.size.Add(0, 1)
 }
 
 // LoadOrStore retrieves an existing value or stores a new one if the key
@@ -768,6 +768,7 @@ findLoop:
 					newEntry,
 				},
 			}))
+			localSize := int(table.size.Add(0, 1))
 			if lastB == root {
 				root.UnlockWithMeta(meta | opNextMask)
 			} else {
@@ -775,12 +776,11 @@ findLoop:
 				root.Unlock()
 			}
 
-			localSize := int(table.size.Add(0, 1))
 			// Check if the table needs to grow
 			if localSize >= table.stripeCap {
 				if loadPtr(&m.rs) == nil {
 					if int(table.size.Value(0)) >= table.growCap {
-						m.tryResize(mapGrowHint, (table.mask+1)<<1)
+						m.tryResize(table, mapGrowHint, automaticResize)
 					}
 				}
 			}
@@ -789,13 +789,13 @@ findLoop:
 		// Insert into empty slot
 		storePtr(emptyB.At(emptyI), newEntry)
 		newMeta := setByte(emptyM, h2v, emptyI)
+		table.size.Add(0, 1)
 		if emptyB == root {
 			root.UnlockWithMeta(newMeta)
 		} else {
 			storeUint64(&emptyB.meta, newMeta)
 			root.Unlock()
 		}
-		table.size.Add(0, 1)
 		return retV, it.loaded
 	case deleteOp:
 		if !it.loaded {
@@ -806,13 +806,13 @@ findLoop:
 		// Delete
 		storePtr(lastB.At(j), nil)
 		newMeta := setByte(meta, h2Empty, j)
+		table.size.Add(0, ^uintptr(0))
 		if lastB == root {
 			root.UnlockWithMeta(newMeta)
 		} else {
 			storeUint64(&lastB.meta, newMeta)
 			root.Unlock()
 		}
-		table.size.Add(0, ^uintptr(0))
 
 		// Check if table shrinking is needed
 		if m.shrinkOn {
@@ -822,7 +822,7 @@ findLoop:
 					if m.minLen < tableLen {
 						size := int(table.size.Value(0))
 						if size < int(tableLen*entriesPerBucket/shrinkFraction) {
-							m.tryResize(mapShrinkHint, tableLen>>1)
+							m.tryResize(table, mapShrinkHint, automaticResize)
 						}
 					}
 				}
@@ -1084,32 +1084,35 @@ func (m *Map[K, V]) Shrink() {
 	m.doResize(mapShrinkHint, 0)
 }
 
+// resizeLen also runs after taking resize ownership. A concurrent Clear can
+// replace the table, and a Rebuild can change the size of the same table.
+func (m *Map[K, V]) resizeLen(table *mapTable, hint mapRebuildHint, sizeAdd int) uintptr {
+	tableLen := table.mask + 1
+	size := max(int(table.size.Value(0)), 0)
+	if sizeAdd == automaticResize {
+		if hint == mapGrowHint && size >= table.growCap {
+			return tableLen << 1
+		}
+		if hint == mapShrinkHint && tableLen > m.minLen && size < int(tableLen*entriesPerBucket/shrinkFraction) {
+			return tableLen >> 1
+		}
+		return tableLen
+	}
+	target := max(calcTableLen(size+sizeAdd), m.minLen)
+	if hint == mapGrowHint {
+		return max(target, tableLen)
+	}
+	return min(target, tableLen)
+}
+
 func (m *Map[K, V]) doResize(
 	hint mapRebuildHint,
 	sizeAdd int,
 ) {
 	for {
-		// Resize check
 		table := (*mapTable)(loadPtr(&m.table))
-		tableLen := table.mask + 1
-		var newLen uintptr
-		if hint == mapGrowHint {
-			if sizeAdd <= 0 {
-				return
-			}
-			newLen = calcTableLen(int(table.size.Value(0)) + sizeAdd)
-			if newLen <= tableLen {
-				return
-			}
-		} else {
-			// mapShrinkHint
-			if tableLen <= m.minLen {
-				return
-			}
-			newLen = calcTableLen(int(table.size.Value(0)))
-			if newLen >= tableLen {
-				return
-			}
+		if m.resizeLen(table, hint, sizeAdd) == table.mask+1 {
+			return
 		}
 		// Help finishing rebuild if needed
 		if rs := (*rebuildState)(loadPtr(&m.rs)); rs != nil {
@@ -1124,9 +1127,10 @@ func (m *Map[K, V]) doResize(
 			default:
 				rs.latch.Wait()
 			}
+			continue
 		}
 
-		if m.tryResize(hint, newLen) {
+		if m.tryResize(table, hint, sizeAdd) {
 			return
 		}
 	}
@@ -1155,7 +1159,7 @@ func (m *Map[K, V]) CloneTo(clone *Map[K, V]) {
 	clone.valEqual = m.valEqual
 	clone.canDedup = m.canDedup
 	clone.minLen = m.minLen
-	newLen := calcTableLen(int(table.size.Value(0)))
+	newLen := max(calcTableLen(int(table.size.Value(0))), m.minLen)
 	newTable := newMapTable(newLen, maxProcs())
 	atomic.StorePointer(&clone.table, unsafe.Pointer(newTable))
 	for k, v := range m.All() {
@@ -1164,8 +1168,11 @@ func (m *Map[K, V]) CloneTo(clone *Map[K, V]) {
 }
 
 // Rebuild performs a map rebuild operation with the given function.
-// The function is executed with exclusive access to the map.
-// Concurrent writers are always blocked during the rebuild.
+// Before running fn, Rebuild scans the root buckets and waits for in-flight
+// writers. Setup is O(number of root buckets), even for an empty callback.
+// Other writers wait until fn returns. Readers can observe intermediate updates.
+// The V6-backed FlatMap lets in-flight writers finish on their captured table
+// as described in [V6Map.Rebuild].
 //
 // Parameters:
 //   - fn: The function to execute during rebuild.
@@ -1178,7 +1185,19 @@ func (m *Map[K, V]) CloneTo(clone *Map[K, V]) {
 //   - fn must return normally. An escaping panic leaves the rebuild active;
 //     recovery outside Rebuild does not release it or roll back changes.
 func (m *Map[K, V]) Rebuild(fn func(m *MapRebuild[K, V])) {
-	m.rebuild(mapRebuildBlockWritersHint, fn)
+	m.rebuild(mapRebuildBlockWritersHint, func(r *MapRebuild[K, V]) {
+		// New writers check rs under their root lock. Drain writers that
+		// passed that check before rs was installed, including their counts.
+		table := (*mapTable)(loadPtr(&m.table))
+		for i := uintptr(0); i <= table.mask; i++ {
+			b := table.buckets.At(i)
+			if atomic.LoadUint64(&b.meta)&opLockMask != 0 {
+				b.Lock()
+				b.Unlock() //nolint:staticcheck // Acquiring the lock waits for the in-flight writer.
+			}
+		}
+		fn(r)
+	})
 }
 
 // rebuild reorganizes the map. Only these hints are supported:
@@ -1264,25 +1283,28 @@ func (m *Map[K, V]) endRebuild(rs *rebuildState) {
 }
 
 //go:noinline
-func (m *Map[K, V]) tryResize(hint mapRebuildHint, newLen uintptr) bool {
+func (m *Map[K, V]) tryResize(table *mapTable, hint mapRebuildHint, sizeAdd int) bool {
+	if (*mapTable)(loadPtr(&m.table)) != table {
+		return false
+	}
 	rs := m.beginRebuild(hint)
 	if rs == nil {
 		return false
 	}
 
-	table := (*mapTable)(loadPtr(&m.table))
+	if (*mapTable)(loadPtr(&m.table)) != table {
+		m.endRebuild(rs)
+		return false
+	}
 	tableLen := table.mask + 1
+	newLen := m.resizeLen(table, hint, sizeAdd)
+	if newLen == tableLen {
+		m.endRebuild(rs)
+		return true
+	}
 	if hint == mapGrowHint {
-		if newLen <= tableLen {
-			m.endRebuild(rs)
-			return true
-		}
 		atomic.AddUint32(&m.growths, 1)
 	} else {
-		if newLen >= tableLen || newLen < m.minLen {
-			m.endRebuild(rs)
-			return true
-		}
 		atomic.AddUint32(&m.shrinks, 1)
 	}
 
@@ -1342,7 +1364,9 @@ func (m *Map[K, V]) copyBucket(
 	oldLen, baseLen uintptr,
 	newTable *mapTable,
 ) {
-	mask := newTable.mask
+	// A rehashed NaN can change every bit. Keep the low bits owned by this
+	// copier so that workers never write the same destination bucket.
+	growMask := newTable.mask &^ (baseLen - 1)
 	var copied uintptr
 	for i := start; i < end; i++ {
 		// Visit all source buckets that map to this destination bucket.
@@ -1381,7 +1405,7 @@ func (m *Map[K, V]) copyBucket(
 							h2v = h2(hash)
 						}
 					}
-					idx := mask & h1v
+					idx := i | (h1v & growMask)
 					destB := newTable.buckets.At(idx)
 					// Append entry to the destination bucket
 					for {

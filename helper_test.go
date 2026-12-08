@@ -10,6 +10,17 @@ import (
 	"time"
 )
 
+func waitForCondition(t *testing.T, ready func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ready() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for concurrent operation")
+		}
+		runtime.Gosched()
+	}
+}
+
 func TestHelperWait(t *testing.T) {
 	// Case 1: Success
 	err := Wait(context.Background(), func() {

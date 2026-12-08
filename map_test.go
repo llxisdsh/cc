@@ -53,12 +53,12 @@ type mapStats struct {
 	// MinEntries is the minimum number of entries per a chain of
 	// buckets, i.e., a root bucket and its chained buckets.
 	MinEntries uintptr
-	// MinEntries is the maximum number of entries per a chain of
+	// MaxEntries is the maximum number of entries per a chain of
 	// buckets, i.e., a root bucket and its chained buckets.
 	MaxEntries uintptr
 	// TotalGrowths is the number of times the hash table grew.
 	TotalGrowths uint32
-	// TotalGrowths is the number of times the hash table shrunk.
+	// TotalShrinks is the number of times the hash table shrunk.
 	TotalShrinks uint32
 }
 
@@ -4588,6 +4588,30 @@ var benchmarkCases = []struct {
 
 // ----------------------------------------------------------------
 
+func TestCloneToPreservesCapacityFloor(t *testing.T) {
+	m := NewMap[int, int](WithCapacity(1024))
+	m.Store(1, 42)
+	var clone Map[int, int]
+	m.CloneTo(&clone)
+	if got := (*mapTable)(clone.table).mask + 1; got != m.minLen {
+		t.Errorf("Map clone has %d buckets, want %d", got, m.minLen)
+	}
+	if v, ok := clone.Load(1); !ok || v != 42 {
+		t.Errorf("Map clone Load(1) = %d, %t", v, ok)
+	}
+
+	f := NewFunnelMap[int, int](WithCapacity(1024))
+	f.Store(1, 42)
+	var fc FunnelMap[int, int]
+	f.CloneTo(&fc)
+	if got := (*funnelTable[int, int])(fc.table).mask + 1; got != f.minLen {
+		t.Errorf("FunnelMap clone has %d buckets, want %d", got, f.minLen)
+	}
+	if v, ok := fc.Load(1); !ok || v != 42 {
+		t.Errorf("FunnelMap clone Load(1) = %d, %t", v, ok)
+	}
+}
+
 // TestMapClone tests the Clone function of Map
 func TestMapClone(t *testing.T) {
 	// Test with empty map
@@ -5048,6 +5072,49 @@ func TestMapGrow_UninitializedMap(t *testing.T) {
 	}
 }
 
+func TestResizeDiscardsReplacedTableAndHonorsFloor(t *testing.T) {
+	m := NewMap[int, int](WithCapacity(1024))
+	old := (*mapTable)(m.table)
+	m.Clear()
+	if m.tryResize(old, mapGrowHint, 1<<16) {
+		t.Fatal("Map accepted resize for a cleared table")
+	}
+	m.Grow(1 << 16)
+	m.Shrink()
+	if got := (*mapTable)(m.table).mask + 1; got != m.minLen {
+		t.Fatalf("Map.Shrink left %d buckets, want %d", got, m.minLen)
+	}
+	f := NewFunnelMap[int, int](WithCapacity(1024))
+	oldF := (*funnelTable[int, int])(f.table)
+	f.Clear()
+	if f.tryResize(oldF, mapGrowHint, 1<<16) {
+		t.Fatal("FunnelMap accepted resize for a cleared table")
+	}
+	f.Grow(1 << 16)
+	f.Shrink()
+	if got := (*funnelTable[int, int])(f.table).mask + 1; got != f.minLen {
+		t.Fatalf("FunnelMap.Shrink left %d buckets, want %d", got, f.minLen)
+	}
+}
+
+func TestResizeLenPreservesGrowReserveWithNegativeSample(t *testing.T) {
+	const reserve = 1024
+	m := NewMap[int, int]()
+	table := (*mapTable)(m.table)
+	// Model a transient negative snapshot of the per-P counters.
+	table.size.Add(0, ^uintptr(reserve-1))
+	if got, want := m.resizeLen(table, mapGrowHint, reserve), calcTableLen(reserve); got != want {
+		t.Errorf("Map grow target = %d buckets, want %d", got, want)
+	}
+
+	f := NewFunnelMap[int, int]()
+	ft := (*funnelTable[int, int])(f.table)
+	ft.size.Add(0, ^uintptr(reserve-1))
+	if got, want := f.resizeLen(ft, mapGrowHint, reserve), fCalcTableLen(reserve); got != want {
+		t.Errorf("FunnelMap grow target = %d buckets, want %d", got, want)
+	}
+}
+
 func TestMapShrink_Basic(t *testing.T) {
 	m := NewMap[string, int]()
 
@@ -5247,6 +5314,57 @@ func TestMapShrink_AutomaticVsManual(t *testing.T) {
 
 	t.Logf("Automatic shrink stats: %s", stats1.String())
 	t.Logf("Manual shrink stats: %s", stats2.String())
+}
+
+func TestMapParallelResizeWithNaN(t *testing.T) {
+	const n = 4096
+	type floatMap interface {
+		Store(float64, int)
+		Load(float64) (int, bool)
+		Grow(int)
+		Shrink()
+		Range(func(float64, int) bool)
+		Size() int
+	}
+	for name, m := range map[string]floatMap{
+		"Map":       NewMap[float64, int](WithCapacity(2 * n)),
+		"FunnelMap": NewFunnelMap[float64, int](WithCapacity(2 * n)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			// The default Go hash may change on each call for the same NaN.
+			for i := range n {
+				m.Store(float64(i), i)
+				m.Store(math.NaN(), n+i)
+			}
+			for _, resize := range []func(){func() { m.Grow(2 * n) }, m.Shrink} {
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				for range 8 {
+					wg.Add(1)
+					go func() { defer wg.Done(); <-start; resize() }()
+				}
+				close(start)
+				wg.Wait()
+				seen := make([]bool, 2*n)
+				m.Range(func(k float64, v int) bool {
+					if v < 0 || v >= len(seen) || seen[v] || (v >= n) != math.IsNaN(k) {
+						t.Fatalf("unexpected or duplicate entry (%v, %d)", k, v)
+					}
+					seen[v] = true
+					return true
+				})
+				for i := range n {
+					v, ok := m.Load(float64(i))
+					if !ok || v != i || !seen[i] || !seen[n+i] {
+						t.Fatalf("entry %d: Load=(%d, %v), Range saw ordinary=%v NaN=%v", i, v, ok, seen[i], seen[n+i])
+					}
+				}
+				if size := m.Size(); size != len(seen) {
+					t.Fatalf("Size=%d, want %d", size, len(seen))
+				}
+			}
+		})
+	}
 }
 
 func TestMapGrowShrink_DataIntegrity(t *testing.T) {
@@ -7038,6 +7156,55 @@ func TestMap_RangeProcess_WriterBlocking_Verification(t *testing.T) {
 	if val, ok := m.Load(0); !ok || val != 999 {
 		t.Errorf("Expected final value 999, got %v (ok=%v)", val, ok)
 	}
+}
+
+func TestMapShrinkAfterRebuildWrites(t *testing.T) {
+	m := NewMap[int, int]()
+	m.Grow(1 << 15)
+	done := make(chan struct{})
+	const n = 2048
+	m.Rebuild(func(r *MapRebuild[int, int]) {
+		go func() { m.Shrink(); close(done) }()
+		rs := (*rebuildState)(loadPtr(&m.rs))
+		waitForCondition(t, func() bool { return rs.latch.state.Load() >= latchOneWaiter })
+		for k := range n {
+			r.Store(k, k)
+		}
+	})
+	<-done
+	if got, want := (*mapTable)(m.table).mask+1, calcTableLen(n); got != want {
+		t.Fatalf("Shrink after Rebuild: %d buckets, want %d for %d live entries", got, want, n)
+	}
+}
+
+func TestMapRebuildWaitsForInFlightCompute(t *testing.T) {
+	var m Map[int, int]
+	entered, resume := make(chan struct{}), make(chan struct{})
+	go m.Compute(0, func(e *MapEntry[int, int]) {
+		close(entered)
+		<-resume
+		e.Update(42)
+	})
+	<-entered
+	done := make(chan struct{})
+	go func() {
+		m.Rebuild(func(r *MapRebuild[int, int]) {
+			if v, ok := r.Load(0); !ok || v != 42 || r.Size() != 1 {
+				t.Errorf("Rebuild saw the unfinished write: Load=(%d, %v), Size=%d", v, ok, r.Size())
+			}
+		})
+		close(done)
+	}()
+	waitForCondition(t, func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return loadPtr(&m.rs) != nil
+		}
+	})
+	close(resume)
+	<-done
 }
 
 func TestMap_Rebuild_ZeroValue(t *testing.T) {

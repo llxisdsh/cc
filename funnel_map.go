@@ -345,7 +345,7 @@ slowPath:
 		if loadPtr(&m.rs) == nil {
 			totalSize := int(table.size.Value(0)) + table.overflow.Size()
 			if totalSize >= table.growCap {
-				m.tryResize(mapGrowHint, (table.mask+1)<<1)
+				m.tryResize(table, mapGrowHint, automaticResize)
 			}
 		}
 	}
@@ -725,7 +725,7 @@ slowPath:
 			if loadPtr(&m.rs) == nil {
 				totalSize := int(table.size.Value(0)) + table.overflow.Size()
 				if totalSize >= table.growCap {
-					m.tryResize(mapGrowHint, (table.mask+1)<<1)
+					m.tryResize(table, mapGrowHint, automaticResize)
 				}
 			}
 		}
@@ -754,7 +754,7 @@ slowPath:
 					if m.minLen < tableLen {
 						totalSize := int(table.size.Value(0)) + table.overflow.Size()
 						if totalSize < int(tableLen*fEntriesPerBucket/shrinkFraction) {
-							m.tryResize(mapShrinkHint, tableLen>>1)
+							m.tryResize(table, mapShrinkHint, automaticResize)
 						}
 					}
 				}
@@ -1031,34 +1031,35 @@ func (m *FunnelMap[K, V]) Shrink() {
 	m.doResize(mapShrinkHint, 0)
 }
 
+// Recheck the current table and both its inline and overflow counts after
+// taking resize ownership. A queued request may have waited for Clear.
+func (m *FunnelMap[K, V]) resizeLen(table *funnelTable[K, V], hint mapRebuildHint, sizeAdd int) uintptr {
+	tableLen := table.mask + 1
+	size := max(int(table.size.Value(0))+table.overflow.Size(), 0)
+	if sizeAdd == automaticResize {
+		if hint == mapGrowHint && size >= table.growCap {
+			return tableLen << 1
+		}
+		if hint == mapShrinkHint && tableLen > m.minLen && size < int(tableLen*fEntriesPerBucket/shrinkFraction) {
+			return tableLen >> 1
+		}
+		return tableLen
+	}
+	target := max(fCalcTableLen(size+sizeAdd), m.minLen)
+	if hint == mapGrowHint {
+		return max(target, tableLen)
+	}
+	return min(target, tableLen)
+}
+
 func (m *FunnelMap[K, V]) doResize(
 	hint mapRebuildHint,
 	sizeAdd int,
 ) {
 	for {
-		// Resize check
 		table := (*funnelTable[K, V])(loadPtr(&m.table))
-		tableLen := table.mask + 1
-		var newLen uintptr
-		if hint == mapGrowHint {
-			if sizeAdd <= 0 {
-				return
-			}
-			totalSize := int(table.size.Value(0)) + table.overflow.Size()
-			newLen = fCalcTableLen(totalSize + sizeAdd)
-			if newLen <= tableLen {
-				return
-			}
-		} else {
-			// mapShrinkHint
-			if tableLen <= m.minLen {
-				return
-			}
-			totalSize := int(table.size.Value(0)) + table.overflow.Size()
-			newLen = fCalcTableLen(totalSize)
-			if newLen >= tableLen {
-				return
-			}
+		if m.resizeLen(table, hint, sizeAdd) == table.mask+1 {
+			return
 		}
 		// Help finishing rebuild if needed
 		if rs := (*funnelRebuildState)(loadPtr(&m.rs)); rs != nil {
@@ -1073,9 +1074,10 @@ func (m *FunnelMap[K, V]) doResize(
 			default:
 				rs.latch.Wait()
 			}
+			continue
 		}
 
-		if m.tryResize(hint, newLen) {
+		if m.tryResize(table, hint, sizeAdd) {
 			return
 		}
 	}
@@ -1105,7 +1107,7 @@ func (m *FunnelMap[K, V]) CloneTo(clone *FunnelMap[K, V]) {
 	clone.canDedup = m.canDedup
 	clone.minLen = m.minLen
 	totalSize := int(table.size.Value(0)) + table.overflow.Size()
-	newLen := fCalcTableLen(totalSize)
+	newLen := max(fCalcTableLen(totalSize), m.minLen)
 	newTable := newFunnelTable[K, V](newLen)
 	atomic.StorePointer(&clone.table, unsafe.Pointer(newTable))
 	for k, v := range m.All() {
@@ -1192,24 +1194,24 @@ func (m *FunnelMap[K, V]) endRebuild(rs *funnelRebuildState) {
 }
 
 //go:noinline
-func (m *FunnelMap[K, V]) tryResize(hint mapRebuildHint, newLen uintptr) bool {
+func (m *FunnelMap[K, V]) tryResize(table *funnelTable[K, V], hint mapRebuildHint, sizeAdd int) bool {
+	if (*funnelTable[K, V])(loadPtr(&m.table)) != table {
+		return false
+	}
 	rs := m.beginRebuild(hint)
 	if rs == nil {
 		return false
 	}
 
-	table := (*funnelTable[K, V])(loadPtr(&m.table))
+	if (*funnelTable[K, V])(loadPtr(&m.table)) != table {
+		m.endRebuild(rs)
+		return false
+	}
 	tableLen := table.mask + 1
-	if hint == mapGrowHint {
-		if newLen <= tableLen {
-			m.endRebuild(rs)
-			return true
-		}
-	} else {
-		if newLen >= tableLen || newLen < m.minLen {
-			m.endRebuild(rs)
-			return true
-		}
+	newLen := m.resizeLen(table, hint, sizeAdd)
+	if newLen == tableLen {
+		m.endRebuild(rs)
+		return true
 	}
 
 	cpus := maxProcs()
@@ -1277,7 +1279,9 @@ func (m *FunnelMap[K, V]) copyBucket(
 	oldLen, baseLen uintptr,
 	newTable *funnelTable[K, V],
 ) {
-	mask := newTable.mask
+	// A rehashed NaN can change every bit. Keep the low bits owned by this
+	// copier so that workers never write the same destination bucket.
+	growMask := newTable.mask &^ (baseLen - 1)
 	var copiedInline uintptr
 	for i := start; i < end; i++ {
 		// Visit all source buckets that map to this destination bucket.
@@ -1312,7 +1316,7 @@ func (m *FunnelMap[K, V]) copyBucket(
 						h2v = h2(hash)
 					}
 				}
-				idx := mask & h1v
+				idx := i | (h1v & growMask)
 				destB := newTable.buckets.At(idx)
 				// Append entry to the destination bucket
 				destMeta := destB.meta

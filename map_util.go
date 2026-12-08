@@ -80,6 +80,10 @@ const (
 	resizeOverPartition = 8
 )
 
+// Grow accepts a positive sizeAdd and Shrink uses zero. Automatic resizes
+// recheck the load threshold before choosing a single size step.
+const automaticResize = -1
+
 type mapRebuildHint uint8
 
 const (
