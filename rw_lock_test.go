@@ -20,8 +20,8 @@ func TestRWLock_Basic(t *testing.T) {
 
 func TestRWLock_ReadersAndWriters(t *testing.T) {
 	var rw RWLock
-	var readers int32
-	var writers int32
+	var readers atomic.Int32
+	var writers atomic.Int32
 
 	const loops = 1000
 	readerN := runtime.GOMAXPROCS(0)
@@ -35,8 +35,8 @@ func TestRWLock_ReadersAndWriters(t *testing.T) {
 			defer wg.Done()
 			for range loops {
 				rw.RLock()
-				n := atomic.AddInt32(&readers, 1)
-				if atomic.LoadInt32(&writers) != 0 {
+				n := readers.Add(1)
+				if writers.Load() != 0 {
 					t.Errorf("reader observed active writer")
 					rw.RUnlock()
 					return
@@ -46,7 +46,7 @@ func TestRWLock_ReadersAndWriters(t *testing.T) {
 					rw.RUnlock()
 					return
 				}
-				atomic.AddInt32(&readers, -1)
+				readers.Add(-1)
 				rw.RUnlock()
 			}
 		}()
@@ -57,17 +57,17 @@ func TestRWLock_ReadersAndWriters(t *testing.T) {
 			defer wg.Done()
 			for range loops {
 				rw.Lock()
-				if atomic.AddInt32(&writers, 1) != 1 {
+				if writers.Add(1) != 1 {
 					t.Errorf("multiple writers active")
 					rw.Unlock()
 					return
 				}
-				if atomic.LoadInt32(&readers) != 0 {
+				if readers.Load() != 0 {
 					t.Errorf("writer observed active readers")
 					rw.Unlock()
 					return
 				}
-				atomic.AddInt32(&writers, -1)
+				writers.Add(-1)
 				rw.Unlock()
 			}
 		}()
@@ -89,8 +89,8 @@ func TestRWLock32_Basic(t *testing.T) {
 
 func TestRWLock32_ReadersAndWriters(t *testing.T) {
 	var rw RWLock32
-	var readers int32
-	var writers int32
+	var readers atomic.Int32
+	var writers atomic.Int32
 
 	const loops = 1000
 	readerN := runtime.GOMAXPROCS(0)
@@ -104,8 +104,8 @@ func TestRWLock32_ReadersAndWriters(t *testing.T) {
 			defer wg.Done()
 			for range loops {
 				rw.RLock()
-				n := atomic.AddInt32(&readers, 1)
-				if atomic.LoadInt32(&writers) != 0 {
+				n := readers.Add(1)
+				if writers.Load() != 0 {
 					t.Errorf("reader observed active writer")
 					rw.RUnlock()
 					return
@@ -115,7 +115,7 @@ func TestRWLock32_ReadersAndWriters(t *testing.T) {
 					rw.RUnlock()
 					return
 				}
-				atomic.AddInt32(&readers, -1)
+				readers.Add(-1)
 				rw.RUnlock()
 			}
 		}()
@@ -126,17 +126,17 @@ func TestRWLock32_ReadersAndWriters(t *testing.T) {
 			defer wg.Done()
 			for range loops {
 				rw.Lock()
-				if atomic.AddInt32(&writers, 1) != 1 {
+				if writers.Add(1) != 1 {
 					t.Errorf("multiple writers active")
 					rw.Unlock()
 					return
 				}
-				if atomic.LoadInt32(&readers) != 0 {
+				if readers.Load() != 0 {
 					t.Errorf("writer observed active readers")
 					rw.Unlock()
 					return
 				}
-				atomic.AddInt32(&writers, -1)
+				writers.Add(-1)
 				rw.Unlock()
 			}
 		}()

@@ -313,7 +313,7 @@ func TestSkipMap_ConcurrentLoadOrStoreFn(t *testing.T) {
 	const workers = 100
 	const key = 99
 
-	var executeCount int32
+	var executeCount atomic.Int32
 	var storeCount int32
 
 	for range workers {
@@ -321,7 +321,7 @@ func TestSkipMap_ConcurrentLoadOrStoreFn(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			_, loaded := m.LoadOrStoreFn(key, func() int {
-				atomic.AddInt32(&executeCount, 1)
+				executeCount.Add(1)
 				return 1000
 			})
 			if !loaded {

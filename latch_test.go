@@ -44,7 +44,7 @@ func TestLatchBasic(t *testing.T) {
 
 func TestLatchOpen(t *testing.T) {
 	var e Latch
-	var count int32
+	var count atomic.Int32
 	var wg sync.WaitGroup
 	n := 10
 
@@ -53,20 +53,20 @@ func TestLatchOpen(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			e.Wait()
-			atomic.AddInt32(&count, 1)
+			count.Add(1)
 		}()
 	}
 
 	// Ensure they are waiting
 	time.Sleep(50 * time.Millisecond)
-	if c := atomic.LoadInt32(&count); c != 0 {
+	if c := count.Load(); c != 0 {
 		t.Errorf("Waiters passed early: %d", c)
 	}
 
 	e.Open()
 	wg.Wait()
 
-	if c := atomic.LoadInt32(&count); c != int32(n) {
+	if c := count.Load(); c != int32(n) {
 		t.Errorf("Not all waiters woke up: %d / %d", c, n)
 	}
 }
