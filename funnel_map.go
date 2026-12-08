@@ -878,10 +878,6 @@ func (m *FunnelMap[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 //
 // Recommendation: keep yield lightweight to reduce lock hold time.
 func (m *FunnelMap[K, V]) ComputeRange(yield func(e *MapEntry[K, V]) bool) {
-	m.computeRange(yield, false)
-}
-
-func (m *FunnelMap[K, V]) computeRange(yield func(e *MapEntry[K, V]) bool, ignoreRebuildState bool) {
 restart:
 	table := (*funnelTable[K, V])(loadPtr(&m.table))
 	if table == nil {
@@ -891,32 +887,35 @@ restart:
 		loaded: true,
 	}
 
+	// Writers and copiers use the same root lock. Validate the table after
+	// locking, including for overflow entries, before invoking user code.
+	lockRoot := func(b *funnelBucket) bool {
+		b.Lock()
+		if rs := (*funnelRebuildState)(loadPtr(&m.rs)); rs != nil {
+			switch rs.hint {
+			case mapGrowHint, mapShrinkHint:
+				if fShouldHelpResize(rs) {
+					b.Unlock()
+					m.helpCopyAndWait(rs)
+					return false
+				}
+			case mapRebuildBlockWritersHint:
+				b.Unlock()
+				rs.latch.Wait()
+				return false
+			}
+		}
+		if (*funnelTable[K, V])(loadPtr(&m.table)) != table {
+			b.Unlock()
+			return false
+		}
+		return true
+	}
+
 	for i := uintptr(0); i <= table.mask; i++ {
 		b := table.buckets.At(i)
-		b.Lock()
-
-		if !ignoreRebuildState {
-			if rs := (*funnelRebuildState)(loadPtr(&m.rs)); rs != nil {
-				switch rs.hint {
-				case mapGrowHint, mapShrinkHint:
-					if fShouldHelpResize(rs) {
-						b.Unlock()
-						m.helpCopyAndWait(rs)
-						goto restart
-					}
-				case mapRebuildBlockWritersHint:
-					b.Unlock()
-					rs.latch.Wait()
-					goto restart
-				default:
-					// mapRebuildAllowWritersHint: allow concurrent writers
-				}
-			}
-
-			if newTable := (*funnelTable[K, V])(loadPtr(&m.table)); table != newTable {
-				b.Unlock()
-				goto restart
-			}
+		if !lockRoot(b) {
+			goto restart
 		}
 
 		meta := loadUint64Fast(&b.meta)
@@ -962,42 +961,27 @@ restart:
 		b.Unlock()
 	}
 
-	// Process overflow
-	overflow := table.overflow
-	for k, v := range overflow.All() {
-		if !ignoreRebuildState {
-			if rs := (*funnelRebuildState)(loadPtr(&m.rs)); rs != nil {
-				switch rs.hint {
-				case mapGrowHint, mapShrinkHint:
-					if fShouldHelpResize(rs) {
-						m.helpCopyAndWait(rs)
-						goto restart
-					}
-				case mapRebuildBlockWritersHint:
-					rs.latch.Wait()
-					goto restart
-				default:
-					// mapRebuildAllowWritersHint: allow concurrent writers
-				}
-			}
-
-			if newTable := (*funnelTable[K, V])(loadPtr(&m.table)); table != newTable {
-				goto restart
-			}
+	head := table.overflow.loadHead()
+	if head == nil {
+		return
+	}
+	var nanPrevs skipNodeArray[K, V]
+	for node := head.next(0); node != nil; node = node.next(0) {
+		k := node.key
+		var h1v uintptr
+		if m.intKey {
+			h1v = intHash[K](noescape(unsafe.Pointer(&k))) / fEntriesPerBucket
+		} else if k == k {
+			h1v = h1(m.keyHash(noescape(unsafe.Pointer(&k)), m.seed))
 		}
-
-		it.entry.key = k
-		it.entry.val = v
-		it.op = cancelOp
-		shouldContinue := yield(noEscape(&it))
-		switch it.op {
-		case updateOp:
-			overflow.Store(k, it.entry.val)
-		case deleteOp:
-			overflow.Delete(k)
-		default:
-			// cancelOp: no-op
+		// NaNs have no matching key writer. Root zero serializes traversals
+		// that modify these nodes and participates in the resize barrier.
+		b := table.buckets.At(h1v & table.mask)
+		if !lockRoot(b) {
+			goto restart
 		}
+		shouldContinue := table.overflow.computeNode(node, &nanPrevs, &it, yield)
+		b.Unlock()
 		if !shouldContinue {
 			return
 		}

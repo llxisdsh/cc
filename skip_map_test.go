@@ -1,11 +1,13 @@
 package cc
 
 import (
+	"math"
 	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestSkipMap_Basic(t *testing.T) {
@@ -408,5 +410,74 @@ func TestSkipMap_ConcurrentStoreStress(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSkipMapWaitsForLinkedNode(t *testing.T) {
+	m := NewSkipMap[int, int]()
+	node := newSkipNode(1, 42, 1)
+	m.loadHead().setNext(0, node) // An inserter has published only the first link.
+	done := make(chan struct{}, 2)
+	start := make(chan struct{}, 2)
+	go func() { start <- struct{}{}; m.Store(1, 42); done <- struct{}{} }()
+	go func() {
+		start <- struct{}{}
+		m.LoadOrStoreFn(1, func() int { t.Error("existing value was recomputed"); return 0 })
+		done <- struct{}{}
+	}()
+	<-start
+	<-start
+	early := 0
+	select {
+	case <-done:
+		early++
+		t.Error("operation returned before its node was visible to Load")
+	case <-time.After(15 * time.Millisecond):
+	}
+	node.setFlag(skipFlagLinked)
+	for i := early; i < 2; i++ {
+		<-done
+	}
+	if v, ok := m.Load(1); !ok || v != 42 {
+		t.Fatalf("Load=(%d, %v)", v, ok)
+	}
+}
+
+func TestSkipMapNaNOrdering(t *testing.T) {
+	m := NewSkipMap[float64, int]()
+	for i := range 64 {
+		m.Store(float64(i), i)
+		m.Store(math.NaN(), i)
+	}
+	for i := range 64 {
+		if v, ok := m.LoadAndDelete(float64(i)); !ok || v != i {
+			t.Fatalf("NaN hid key %d: (%d, %v)", i, v, ok)
+		}
+	}
+	if _, ok := m.Load(math.NaN()); ok || m.Size() != 64 {
+		t.Fatalf("NaN lookup=%v Size=%d, want false and 64 distinct entries", ok, m.Size())
+	}
+}
+
+func TestSkipMapNaNDeletionResumesAfterPredecessorIsRemoved(t *testing.T) {
+	s := NewSkipMap[float64, int]()
+	for i := range 3 {
+		s.Store(math.NaN(), i)
+	}
+	first := s.loadHead().next(0)
+	middle := first.next(0)
+	last := middle.next(0)
+	var scan, otherScan skipNodeArray[float64, int]
+	if v, ok := s.loadAndDelete(middle.key, middle, &scan); !ok || v != 1 || *scan.at(0) != first {
+		t.Fatal("first removal did not retain the live predecessor")
+	}
+	if _, ok := s.loadAndDelete(first.key, first, &otherScan); !ok {
+		t.Fatal("second traversal did not remove the predecessor")
+	}
+	if v, ok := s.loadAndDelete(last.key, last, &scan); !ok || v != 0 || s.Size() != 0 {
+		t.Fatal("remaining node was lost after the predecessor was removed")
+	}
+	if _, ok := s.loadAndDelete(last.key, last, &scan); ok {
+		t.Fatal("removed the same node twice")
 	}
 }

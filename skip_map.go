@@ -21,8 +21,9 @@ const (
 
 // SkipMap represents a lock-free, concurrent-safe skip list mapping keys to values.
 // It is designed to scale under heavy contention while minimizing cache-line bounces.
-// The zero value is ready to use.
+// The zero value is ready to use. Share an initialized SkipMap by pointer.
 type SkipMap[K cmp.Ordered, V any] struct {
+	_        noCopy
 	head     unsafe.Pointer // *skipNode[K, V]
 	topLevel uintptr
 	count    uintptr
@@ -204,11 +205,13 @@ func (s *SkipMap[K, V]) randomLevel() int {
 	return lvl
 }
 
+// Order NaNs before ordinary keys so they cannot hide a later key. Equality
+// still follows Go map semantics: a NaN never matches a lookup.
 func (s *SkipMap[K, V]) searchFrom(curr *skipNode[K, V], k K, prevs, nexts *skipNodeArray[K, V]) *skipNode[K, V] {
 	top := int(loadUintptr(&s.topLevel)) - 1
 	for i := top; i >= 0; i-- {
 		nex := curr.next(i)
-		for nex != nil && nex.key < k {
+		for nex != nil && cmp.Less(nex.key, k) {
 			curr = nex
 			nex = curr.next(i)
 		}
@@ -227,7 +230,7 @@ func (s *SkipMap[K, V]) searchForDeleteFrom(curr *skipNode[K, V], k K, prevs, ne
 	top := int(loadUintptr(&s.topLevel)) - 1
 	for i := top; i >= 0; i-- {
 		nex := curr.next(i)
-		for nex != nil && nex.key < k {
+		for nex != nil && cmp.Less(nex.key, k) {
 			curr = nex
 			nex = curr.next(i)
 		}
@@ -266,11 +269,11 @@ func (s *SkipMap[K, V]) Store(key K, value V) {
 
 	for {
 		if hit := s.searchFrom(head, key, &prevs, &nexts); hit != nil {
-			if !hit.hasFlag(skipFlagMarked) {
+			if hit.hasFlags(skipFlagLinked|skipFlagMarked, skipFlagLinked) {
 				hit.storeVal(value)
 				return
 			}
-			continue // node is undergoing deletion; retry insertion.
+			continue // Wait for insertion to publish or deletion to unlink the node.
 		}
 
 		lockedTop := -1
@@ -316,7 +319,7 @@ func (s *SkipMap[K, V]) Load(key K) (value V, ok bool) {
 	top := int(loadUintptr(&s.topLevel)) - 1
 	for i := top; i >= 0; i-- {
 		nex := curr.next(i)
-		for nex != nil && nex.key < key {
+		for nex != nil && cmp.Less(nex.key, key) {
 			curr = nex
 			nex = curr.next(i)
 		}
@@ -338,19 +341,45 @@ func (s *SkipMap[K, V]) Delete(key K) {
 
 // LoadAndDelete ensures the removal of a mapping and returns it.
 func (s *SkipMap[K, V]) LoadAndDelete(key K) (value V, loaded bool) {
+	var prevs skipNodeArray[K, V]
+	return s.loadAndDelete(key, nil, &prevs)
+}
+
+// During FunnelMap iteration a NaN must be removed by node identity. The
+// caller serializes removals and visits targets in forward order, allowing
+// each level to resume from its previous predecessor.
+func (s *SkipMap[K, V]) loadAndDelete(key K, target *skipNode[K, V], prevs *skipNodeArray[K, V]) (value V, loaded bool) {
 	head := s.loadHead()
 	if head == nil {
 		return *new(V), false
 	}
 
 	var (
-		victim       *skipNode[K, V]
-		marked       bool
-		victimLvl    = -1
-		prevs, nexts skipNodeArray[K, V]
+		victim    *skipNode[K, V]
+		marked    bool
+		victimLvl = -1
+		nexts     skipNodeArray[K, V]
 	)
 	for {
-		hitLvl := s.searchForDeleteFrom(head, key, &prevs, &nexts)
+		var hitLvl int
+		if target == nil {
+			hitLvl = s.searchForDeleteFrom(head, key, prevs, &nexts)
+		} else {
+			hitLvl = int(target.level) - 1
+			for i := range int(target.level) {
+				p := *prevs.at(i)
+				if p == nil || p.hasFlag(skipFlagMarked) {
+					p = head // Another traversal can delete a saved predecessor.
+				}
+				for n := p.next(i); n != target; n = p.next(i) {
+					if n == nil {
+						return *new(V), false
+					}
+					p = n
+				}
+				*prevs.at(i), *nexts.at(i) = p, target
+			}
+		}
 
 		isRemovable := hitLvl != -1 &&
 			(*nexts.at(hitLvl)).hasFlags(skipFlagLinked|skipFlagMarked, skipFlagLinked) &&
@@ -385,7 +414,7 @@ func (s *SkipMap[K, V]) LoadAndDelete(key K) (value V, loaded bool) {
 			}
 
 			if !isValid {
-				purgeLocks(&prevs, lockedTop)
+				purgeLocks(prevs, lockedTop)
 				continue
 			}
 
@@ -393,7 +422,7 @@ func (s *SkipMap[K, V]) LoadAndDelete(key K) (value V, loaded bool) {
 				(*prevs.at(i)).setNext(i, victim.next(i))
 			}
 			victim.unlock()
-			purgeLocks(&prevs, lockedTop)
+			purgeLocks(prevs, lockedTop)
 
 			atomic.AddUintptr(&s.count, ^uintptr(0))
 			return victim.loadVal(), true
@@ -409,6 +438,27 @@ func (s *SkipMap[K, V]) LoadAndDelete(key K) (value V, loaded bool) {
 		// Otherwise, the node is physically present but in a transient state
 		// (e.g., being inserted or partially linked). We must retry.
 	}
+}
+
+// computeNode applies one iteration callback while FunnelMap holds the root
+// lock for this key. Recheck membership under that lock before calling yield.
+func (s *SkipMap[K, V]) computeNode(node *skipNode[K, V], nanPrevs *skipNodeArray[K, V], it *MapEntry[K, V], yield func(*MapEntry[K, V]) bool) bool {
+	if !node.hasFlags(skipFlagLinked|skipFlagMarked, skipFlagLinked) {
+		return true
+	}
+	it.entry.key, it.entry.val, it.op = node.key, node.loadVal(), cancelOp
+	more := yield(noEscape(it))
+	switch it.op {
+	case updateOp:
+		node.storeVal(it.entry.val)
+	case deleteOp:
+		if node.key != node.key {
+			s.loadAndDelete(node.key, node, nanPrevs)
+		} else {
+			s.Delete(node.key)
+		}
+	}
+	return more
 }
 
 // LoadOrStore updates value if identical key misses in mapping.
@@ -428,7 +478,7 @@ func (s *SkipMap[K, V]) LoadOrStoreFn(key K, newValFn func() V) (actual V, loade
 		top := int(loadUintptr(&s.topLevel))
 		hit := s.searchFrom(head, key, &prevs, &nexts)
 		if hit != nil {
-			if !hit.hasFlag(skipFlagMarked) {
+			if hit.hasFlags(skipFlagLinked|skipFlagMarked, skipFlagLinked) {
 				return hit.loadVal(), true
 			}
 			continue

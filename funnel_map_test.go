@@ -2,6 +2,7 @@ package cc
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -694,4 +695,65 @@ func TestFunnelMap_ConcurrentRange(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+}
+
+func TestFunnelMapComputeRangeOverflow(t *testing.T) {
+	m := NewFunnelMap[float64, int](WithKeyHasher(func(float64, uintptr) uintptr { return 0 }))
+	const n = 32
+	for i := range n {
+		m.Store(float64(i), i)
+		m.Store(math.NaN(), n+i)
+	}
+	// Keep half the NaNs and delete the rest by identity. A key lookup
+	// cannot distinguish any of these entries, even with a stable hash.
+	m.ComputeRange(func(e *MapEntry[float64, int]) bool {
+		if e.Value()%2 == 0 {
+			e.Delete()
+		} else {
+			e.Update(e.Value() + 2*n)
+		}
+		return true
+	})
+	seen := make(map[int]bool)
+	m.Range(func(k float64, v int) bool {
+		if v < 2*n || v >= 4*n || v%2 == 0 || seen[v] || math.IsNaN(k) != (v >= 3*n) {
+			t.Fatalf("unexpected entry (%v, %d)", k, v)
+		}
+		seen[v] = true
+		return true
+	})
+	if len(seen) != n || m.Size() != n {
+		t.Fatalf("Range=%d Size=%d, want %d", len(seen), m.Size(), n)
+	}
+	m.ComputeRange(func(e *MapEntry[float64, int]) bool { e.Delete(); return true })
+	if m.Size() != 0 {
+		t.Fatalf("after deleting all overflow entries, Size=%d", m.Size())
+	}
+}
+
+func TestFunnelMapComputeRangeSerializesOverflowUpdates(t *testing.T) {
+	m := NewFunnelMap[int, int](WithKeyHasher(func(int, uintptr) uintptr { return 0 }))
+	const keys, rounds = 16, 100
+	for k := range keys {
+		m.Store(k, 0)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range rounds {
+			for k := range keys {
+				m.Compute(k, func(e *MapEntry[int, int]) { e.Update(e.Value() + 1) })
+			}
+		}
+	}()
+	for range rounds {
+		m.ComputeRange(func(e *MapEntry[int, int]) bool { e.Update(e.Value() + 1); return true })
+	}
+	wg.Wait()
+	for k := range keys {
+		if v, ok := m.Load(k); !ok || v != 2*rounds {
+			t.Fatalf("Load(%d)=(%d, %v), want %d", k, v, ok, 2*rounds)
+		}
+	}
 }
