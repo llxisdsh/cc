@@ -222,3 +222,29 @@ func TestWorkerPool_PendingRunning(t *testing.T) {
 	close(blocker)
 	p.Wait()
 }
+
+func TestWorkerPoolConcurrentCloseAndWaitForPanicHandler(t *testing.T) {
+	p := NewWorkerPool(1, 1)
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var handled atomic.Bool
+	p.OnPanic = func(any) { close(entered); <-resume; handled.Store(true) }
+	if err := p.Submit(func() { panic("task") }); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	done := make(chan bool, 3)
+	for _, wait := range []func(){p.Close, p.Close, p.Wait} {
+		go func() { wait(); done <- handled.Load() }()
+	}
+	// All three callers must be waiting while the handler holds the worker.
+	waitForCondition(t, func() bool {
+		return len(done) != 0 || (p.wg.state.Load()&waiterMask == 2*waiterUnit &&
+			p.taskWg.state.Load()&waiterMask == waiterUnit)
+	})
+	close(resume)
+	for range 3 {
+		if !<-done {
+			t.Error("wait returned before the panic handler finished")
+		}
+	}
+}

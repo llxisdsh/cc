@@ -14,7 +14,6 @@ type WorkerPool struct {
 	taskWg    WaitGroup // cc.WaitGroup for task completion tracking
 	maxWorker int32
 	workers   atomic.Int32
-	active    atomic.Int32 // number of tasks currently being processed
 	closed    bool
 	mu        RWLock
 	// OnPanic is called when a worker panics.
@@ -82,11 +81,9 @@ func (p *WorkerPool) startWorker() {
 		}()
 
 		for task := range p.jobs {
-			p.active.Add(1)
 			func() {
+				defer p.taskWg.Done() // Includes completion of the panic handler.
 				defer func() {
-					p.active.Add(-1)
-					p.taskWg.Done()
 					if r := recover(); r != nil {
 						// Recover from task panic so worker can continue.
 						if p.OnPanic != nil {
@@ -105,12 +102,10 @@ func (p *WorkerPool) startWorker() {
 // Using p.jobs <- task after Close will panic or return ErrPoolClosed.
 func (p *WorkerPool) Close() {
 	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return
+	if !p.closed {
+		p.closed = true
+		close(p.jobs)
 	}
-	p.closed = true
-	close(p.jobs)
 	p.mu.Unlock()
 
 	p.wg.Wait()
