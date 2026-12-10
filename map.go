@@ -357,6 +357,8 @@ slowPath:
 		lastB = (*bucket)(lastB.next)
 	}
 
+	// Count both insert paths before unlocking. Once Rebuild drains this
+	// root, its callback must see the new entry reflected in Size.
 	if emptyB == nil {
 		// No empty slot found, create new bucket and insert
 		storePtr(&lastB.next, unsafe.Pointer(&bucket{
@@ -746,6 +748,8 @@ findLoop:
 		retV = it.entry.val
 	}
 
+	// As in Store, apply size deltas under the root lock. Check for resize
+	// after unlocking because a copier may need to lock this root again.
 	switch it.op {
 	case updateOp:
 		// Update
@@ -882,8 +886,8 @@ func (m *Map[K, V]) All() func(yield func(K, V) bool) {
 	return m.Range
 }
 
-// Size returns the number of key-value pairs in the map.
-// This is an O(1) operation.
+// Size returns the entry count summed across stripes. Concurrent inserts
+// and deletes can change a stripe while the others are being read.
 //
 //go:nosplit
 func (m *Map[K, V]) Size() int {
@@ -940,14 +944,14 @@ func (m *Map[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 //   - Uses per-bucket locking: holds the root-bucket lock while processing
 //     its bucket chain to coordinate with writers and resize operations.
 //   - Cooperates with concurrent grow/shrink; if a resize is detected, it
-//     helps complete copying, then continues on the latest table.
+//     helps complete copying and restarts. A key may be visited again.
 //   - Provides weakly consistent iteration: entries may be updated, added,
 //     or removed concurrently, and may or may not be observed.
 //
 // Parameters:
 //   - yield: user function applied to each key-value pair.
 //
-// Recommendation: keep yield lightweight to reduce lock hold time.
+// Keep yield short. It must return normally to release the root lock.
 func (m *Map[K, V]) ComputeRange(yield func(e *MapEntry[K, V]) bool) {
 	m.computeRange(yield, false)
 }
@@ -964,7 +968,8 @@ restart:
 
 	for i := uintptr(0); i <= table.mask; i++ {
 		root := table.buckets.At(i)
-		// Zero metadata also rules out an overflow chain and an active writer.
+		// Zero metadata rules out an overflow chain and a locked root.
+		// A public scan must still wait if Rebuild owns an empty table.
 		if loadUint64(&root.meta) == metaEmpty && (ignoreRebuildState ||
 			loadPtr(&m.rs) == nil && loadPtr(&m.table) == unsafe.Pointer(table)) {
 			continue
@@ -1027,6 +1032,7 @@ restart:
 					storePtr(b.At(j), nil)
 					meta = setByte(meta, h2Empty, j)
 					storeUint64(&b.meta, meta)
+					// The next callback may call Size.
 					table.size.Add(0, ^uintptr(0))
 				default:
 					// cancelOp: no-op
@@ -1093,6 +1099,8 @@ func (m *Map[K, V]) Shrink() {
 // replace the table, and a Rebuild can change the size of the same table.
 func (m *Map[K, V]) resizeLen(table *mapTable, hint mapRebuildHint, sizeAdd int) uintptr {
 	tableLen := table.mask + 1
+	// A striped sum can briefly look negative. Clamp before adding sizeAdd
+	// so a Grow request still reserves the full number of additional entries.
 	size := max(int(table.size.Value(0)), 0)
 	if sizeAdd == automaticResize {
 		if hint == mapGrowHint && size >= table.growCap {

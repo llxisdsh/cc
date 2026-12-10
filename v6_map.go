@@ -564,8 +564,8 @@ func (m *V6Map[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 //   - Allows concurrent writers during iteration.
 //   - The callback runs inside the bucket's write window: concurrent readers
 //     and writers of that bucket spin until the window closes. Keep yield
-//     very lightweight, and never call operations on the same map from it
-//     (doing so deadlocks).
+//     short and return normally to close the window. Do not call back into
+//     the same map from yield.
 //   - Cooperates with concurrent grow/shrink; if a resize is detected, it
 //     helps complete copying, then restarts on the latest table.
 //   - Provides weakly consistent iteration: entries may be updated, added,
@@ -597,8 +597,10 @@ restart:
 		b := table.buckets.At(i)
 	retryBucket:
 		ctrl := b.state.Load()
+		// Even an empty bucket may have a writer publishing its first
+		// entry. A frozen bucket needs help copying to the new table.
 		if ctrl&(v6LaneMarkerMask|v6WritingMask|v6FrozenMask) == 0 {
-			continue // Nothing to visit. Active writers and freezes still require coordination.
+			continue
 		}
 		ctrl, status := v6BeginWriteWithCtrl(b, ctrl)
 		if status != v6OK {
@@ -723,8 +725,8 @@ func (m *V6Map[K, V]) stats() v6MapStats {
 	return stats
 }
 
-// Size returns the current number of live key-value pairs recorded by the map.
-// It is an O(1) counter snapshot.
+// Size returns occupied slots minus tombstones, summed across stripes.
+// Concurrent writers can change either count between reads.
 func (m *V6Map[K, V]) Size() int {
 	table := m.table.Load()
 	if table == nil {
@@ -1495,7 +1497,8 @@ func (m *V6Map[K, V]) tryResize(old *v6Table[K, V], occupied int, hint v6ResizeH
 			if aggressive {
 				nextLen = min(nextLen<<1, old.bucketLen()<<2)
 			}
-			// Unfrozen old slots can still fill while we allocate and copy.
+			// The live count can miss inserts into unfrozen slots.
+			// Keep the old capacity so those inserts will fit.
 			nextLen = max(nextLen, old.bucketLen())
 			next = newV6Table[K, V](nextLen)
 			old.nextTable.Store(next)
@@ -1740,8 +1743,8 @@ func v6FreezeAndLoadTags(b *v6Bucket) uint64 {
 		if ctrl&v6WritingMask != 0 {
 			continue
 		}
-		// Freezing changes only the control word. This CAS excludes a writer
-		// claiming the same snapshot and publishes the final tags in one step.
+		// Tags and the frozen bit share this word. One CAS excludes writers
+		// while letting readers keep using the frozen bucket.
 		if b.state.CompareAndSwap(ctrl, v6BumpCtrl(ctrl|v6FrozenMask)) {
 			return ctrl
 		}

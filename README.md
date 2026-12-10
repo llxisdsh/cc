@@ -90,7 +90,7 @@ func main() {
     fm := cc.NewFlatMap[string, int](cc.WithCapacity(1000))
     fm.Store("bar", 2)
 
-    // 3. SkipMap (Lock-free, ordered concurrent skip list)
+    // 3. SkipMap (Ordered skip list with lock-free reads)
     sm := cc.NewSkipMap[string, int]()
     sm.Store("baz", 3)
 
@@ -99,7 +99,7 @@ func main() {
     funnel.Store("qux", 4)
 
     // 5. Compute (Atomic Read-Modify-Write)
-    // Safe, lock-free coordination for complex state changes
+    // The callback runs under the key's root bucket lock.
     m.Compute("foo", func(e *cc.MapEntry[string, int]) {
         if e.Loaded() {
             // Atomically increment if exists

@@ -1119,7 +1119,8 @@ func (m *V28Map[K, V]) tryResize(old *v28Table[K, V], occupied int, hint v28Resi
 			if aggressive {
 				nextLen = min(nextLen<<1, old.bucketLen()<<2)
 			}
-			// Unfrozen old slots can still fill while we allocate and copy.
+			// The live count can miss inserts into unfrozen slots.
+			// Keep the old capacity so those inserts will fit.
 			nextLen = max(nextLen, old.bucketLen())
 			next = newV28Table[K, V](nextLen)
 			old.nextTable.Store(next)

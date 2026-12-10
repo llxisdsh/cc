@@ -310,8 +310,8 @@ slowPath:
 		}
 	}
 	if empty := (^meta) & fMetaMask; empty != 0 {
-		// A vacant inline slot may have opened after this key overflowed.
-		// A full root routes both inserts and updates straight to the skip list.
+		// A key can remain in overflow after an inline slot opens. Check
+		// here to avoid a duplicate. A full root goes straight to the list.
 		var inOverflow bool
 		if meta&opNextMask != 0 {
 			_, inOverflow = table.overflow.Load(key)
@@ -483,6 +483,9 @@ func (m *FunnelMap[K, V]) CompareAndDelete(key K, old V) (deleted bool) {
 // Returns:
 //   - actual: The value as returned by the callback.
 //   - loaded: True if the key existed before the callback, false otherwise.
+//
+// fn must return normally to release the root lock. Recover inside fn
+// if needed.
 func (m *FunnelMap[K, V]) Compute(
 	key K,
 	fn func(e *MapEntry[K, V]),
@@ -810,8 +813,8 @@ func (m *FunnelMap[K, V]) All() func(yield func(K, V) bool) {
 	return m.Range
 }
 
-// Size returns the number of key-value pairs in the map.
-// This is an O(1) operation.
+// Size sums the inline counter stripes and the overflow list's count.
+// Concurrent updates may occur between those reads.
 //
 //go:nosplit
 func (m *FunnelMap[K, V]) Size() int {
@@ -866,10 +869,10 @@ func (m *FunnelMap[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 //
 // Concurrency & consistency:
 //   - Allows concurrent writers during iteration.
-//   - Uses per-bucket locking: holds the root-bucket lock while processing
-//     its bucket chain to coordinate with writers and resize operations.
+//   - Holds the root lock while calling yield and applying its change to
+//     an inline entry or an overflow node. yield must return normally.
 //   - Cooperates with concurrent grow/shrink; if a resize is detected, it
-//     helps complete copying, then continues on the latest table.
+//     helps complete copying and restarts. A key may be visited again.
 //   - Provides weakly consistent iteration: entries may be updated, added,
 //     or removed concurrently, and may or may not be observed.
 //
@@ -964,6 +967,8 @@ restart:
 		b.Unlock()
 	}
 
+	// Walk the live skip list. A copy would share its nodes but update
+	// a separate count when a callback deletes one.
 	head := table.overflow.loadHead()
 	if head == nil {
 		return
@@ -1038,6 +1043,8 @@ func (m *FunnelMap[K, V]) Shrink() {
 // taking resize ownership. A queued request may have waited for Clear.
 func (m *FunnelMap[K, V]) resizeLen(table *funnelTable[K, V], hint mapRebuildHint, sizeAdd int) uintptr {
 	tableLen := table.mask + 1
+	// Clamp the combined count before adding the requested grow reserve.
+	// Independent samples of inline and overflow counts can look negative.
 	size := max(int(table.size.Value(0))+table.overflow.Size(), 0)
 	if sizeAdd == automaticResize {
 		if hint == mapGrowHint && size >= table.growCap {
@@ -1282,8 +1289,9 @@ func (m *FunnelMap[K, V]) copyBucket(
 	oldLen, baseLen uintptr,
 	newTable *funnelTable[K, V],
 ) {
-	// A rehashed NaN can change every bit. Keep the low bits owned by this
-	// copier so that workers never write the same destination bucket.
+	// Copiers write destination buckets without locking them. Keep the low
+	// bits from i because Go can hash the same NaN differently on each call.
+	// Only the routing bits added by a grow may come from the new hash.
 	growMask := newTable.mask &^ (baseLen - 1)
 	var copiedInline uintptr
 	for i := start; i < end; i++ {

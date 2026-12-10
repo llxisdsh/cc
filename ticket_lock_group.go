@@ -22,6 +22,8 @@ type TicketLockGroup[K comparable] struct {
 	m Map[K, *lockGroupEntry]
 }
 
+// ref includes callers waiting on mu. Compute serializes changes to ref,
+// so acquiring an existing entry can reuse the pointer already in the map.
 type lockGroupEntry struct {
 	mu  TicketLock
 	ref int32

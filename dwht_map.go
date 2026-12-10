@@ -927,7 +927,8 @@ func (m *DWHTMap[K, V]) tryResize(old *dwhtTable[K, V], occupied int, hint dwhtR
 				nextLen = min(nextLen<<1, slotLen<<2)
 			}
 
-			// Unfrozen old slots can still fill while we allocate and copy.
+			// The live count can miss inserts into unfrozen slots.
+			// Keep the old capacity so those inserts will fit.
 			nextLen = max(nextLen, old.mask+1)
 			newTable := newDWHTTable[K, V](nextLen)
 			old.nextTable.CompareAndSwap(nil, newTable)

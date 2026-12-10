@@ -14,13 +14,15 @@ const (
 )
 
 const (
-	skipFlagLinked uint32 = 1 << iota // [bit0: linked]
-	skipFlagMarked                    // [bit1: marked]
-	skipFlagLock                      // [bit2: lock]
+	// A node may be reachable at level zero before its upper links exist.
+	// Loads can skip it. Store must retry until insertion publishes linked.
+	skipFlagLinked uint32 = 1 << iota
+	skipFlagMarked        // [bit1: marked]
+	skipFlagLock          // [bit2: lock]
 )
 
-// SkipMap represents a lock-free, concurrent-safe skip list mapping keys to values.
-// It is designed to scale under heavy contention while minimizing cache-line bounces.
+// SkipMap is a concurrent skip list. Reads traverse nodes without locking.
+// Writers lock predecessor nodes while changing links.
 // The zero value is ready to use. Share an initialized SkipMap by pointer.
 type SkipMap[K cmp.Ordered, V any] struct {
 	_        noCopy

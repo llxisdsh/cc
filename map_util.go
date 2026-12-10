@@ -471,6 +471,8 @@ func canDedupValue[V any](equal, custom EqualFunc) bool {
 	return custom != nil || (equal != nil && !containsInterface(reflect.TypeFor[V]()))
 }
 
+// Follow only the parts that Go equality examines. Blank fields, empty
+// arrays and the targets of pointers cannot trigger an interface comparison.
 func containsInterface(t reflect.Type) bool {
 	switch t.Kind() {
 	case reflect.Interface:

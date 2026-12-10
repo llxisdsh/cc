@@ -34,6 +34,9 @@ func NewWorkerPool(workers int, queueSize int) *WorkerPool {
 
 // Submit sends a task to the pool.
 //
+// Tasks run on reusable workers. If a task or its OnPanic handler calls
+// runtime.Goexit, that worker exits and queued tasks can be left unrun.
+//
 // Blocking Behavior:
 //   - If the queue is full, this method blocks until a slot becomes available.
 //   - If the pool is closed, it returns ErrPoolClosed immediately.
@@ -72,8 +75,7 @@ func (p *WorkerPool) startWorker() {
 		defer func() {
 			p.workers.Add(-1)
 			if r := recover(); r != nil {
-				// Restart worker if it panicked and pool is not closed
-				// Current strategy: allow worker to die, next Submit will lazy start it.
+				// A later Submit can replace this worker.
 				if p.OnPanic != nil {
 					p.OnPanic(r)
 				}
@@ -97,9 +99,9 @@ func (p *WorkerPool) startWorker() {
 	})
 }
 
-// Close gracefully shuts down the pool.
-// It waits for all submitted tasks to complete before returning.
-// Using p.jobs <- task after Close will panic or return ErrPoolClosed.
+// Close closes the queue once. Every caller waits for the workers to exit,
+// even if another caller closed the queue. Subsequent Submit calls return
+// ErrPoolClosed.
 func (p *WorkerPool) Close() {
 	p.mu.Lock()
 	if !p.closed {

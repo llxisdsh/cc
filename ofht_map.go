@@ -913,7 +913,8 @@ func (m *OFHTMap[K, V]) tryResize(old *ofhtTable[K, V], occupied int, hint ofhtR
 				nextLen = min(nextLen<<1, slotLen<<2)
 			}
 
-			// Unfrozen old slots can still fill while we allocate and copy.
+			// The live count can miss inserts into unfrozen slots.
+			// Keep the old capacity so those inserts will fit.
 			nextLen = max(nextLen, old.mask+1)
 			newTable := newOFHTTable[K, V](nextLen)
 			old.nextTable.Store(newTable)

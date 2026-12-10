@@ -20,7 +20,7 @@ type call[V any] struct {
 	val      V
 	err      error
 	shared   bool
-	returned bool // fn returned a result, including an ordinary error.
+	returned bool // fn returned normally, even if err wraps a recovered panic.
 	chans    []chan<- OnceGroupResult[V]
 }
 
@@ -35,10 +35,8 @@ type OnceGroup[K comparable, V any] struct {
 	m Map[K, *call[V]]
 }
 
-// Do execute and returns the results of the given function, making
-// sure that only one execution is in-flight for a given key at a
-// time. If a duplicate comes in, the duplicate caller waits for the
-// original to complete and receives the same results.
+// Do runs fn for key or waits for the call already registered for key.
+// Forget allows a later call to start while the earlier fn is still running.
 // The return value shared indicates whether v was given to multiple callers.
 //
 // If fn panics or calls runtime.Goexit, the same outcome is propagated to all
@@ -68,12 +66,11 @@ func (g *OnceGroup[K, V]) Do(
 // DoChan is like Do but returns a channel that will receive the
 // results when they are ready.
 //
-// The returned channel will not be closed.
+// The channel stays open. A normal return sends one result. If fn calls
+// runtime.Goexit, the channel receives no result.
 //
-// If the primary execution panics, DoChan will propagate the panic to the
-// caller's goroutine. To ensure the panic is not lost and is observed, the
-// goroutine handling the channel will panic and then block forever (select {}),
-// matching x/sync/singleflight behavior.
+// If fn panics with a DoChan waiter, the group starts a separate goroutine
+// that panics. A recover in the caller cannot intercept it.
 //
 // Like Do, DoChan suppresses only in-flight duplicates. After the call finishes
 // or panics, later calls for the same key execute fn again.
@@ -89,8 +86,9 @@ func (g *OnceGroup[K, V]) DoChan(
 	return ch
 }
 
-// Register waiters under the same key lock that removes the completed call.
-// Once removed (or forgotten), the waiter list and shared flag are final.
+// Register the waiter and mark the call shared under the key lock.
+// ForgetUnshared tests that flag under the same lock. After removal,
+// the primary can deliver to the final waiter list without that lock.
 func (g *OnceGroup[K, V]) join(key K, ch chan<- OnceGroupResult[V]) (*call[V], bool) {
 	return g.m.Compute(key, func(e *MapEntry[K, *call[V]]) {
 		c := e.Value()
