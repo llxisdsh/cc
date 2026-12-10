@@ -265,6 +265,36 @@ func TestV6MapIntHashPartsAvoidsPowerOfTwoStrideClustering(t *testing.T) {
 	}
 }
 
+func TestV6TagStateMasks(t *testing.T) {
+	for _, background := range []uint64{0, 0x0101010101010101, 0xff80fe018000ff01} {
+		for lane := range uintptr(v6SlotsPerBucket) {
+			for tag := range 256 {
+				if tag > 1 && tag < 0x80 {
+					continue
+				}
+				shift := lane * 8
+				want := background&^(uint64(0xff)<<shift) | uint64(tag)<<shift
+				if got := v6SetTag(background, lane, uint8(tag)); got != want {
+					t.Fatalf("set lane %d to %#x in %#x: got %#x, want %#x", lane, tag, background, got, want)
+				}
+				var empty, deleted uint64
+				for i := range v6SlotsPerBucket {
+					marker := uint64(0x80) << (8 * i)
+					switch uint8(want >> (8 * i)) {
+					case v6TagEmpty:
+						empty |= marker
+					case v6TagDeleted:
+						deleted |= marker
+					}
+				}
+				if e, d := v6EmptyBits(want), v6DeletedBits(want); e != empty || d != deleted {
+					t.Fatalf("ctrl %#x: empty/deleted = %#x/%#x, want %#x/%#x", want, e, d, empty, deleted)
+				}
+			}
+		}
+	}
+}
+
 func TestV6MapHashPartsFullTagsUseHighBit(t *testing.T) {
 	const mask = uintptr(1023)
 	for i := range uintptr(4096) {

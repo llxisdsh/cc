@@ -331,12 +331,12 @@ func markZeroBytes(w uint64) uint64 {
 	return (w - 0x0101010101010101) &^ w & metaMask
 }
 
-// setByte sets the byte at index idx in the uint64 w to the value b.
-// Returns the modified uint64 value.
+// setByte replaces byte lane idx in w. Masking the lane bounds the shift
+// to 0..56 so the compiler can omit the fixup for shifts of 64 or more.
 //
 //go:nosplit
 func setByte(w uint64, b uint8, idx uintptr) uint64 {
-	shift := (idx & 7) << 3 // & 7: hints compiler to elide shift bounds checks
+	shift := (idx & 7) << 3
 	return (w &^ (0xff << shift)) | (uint64(b) << shift)
 }
 

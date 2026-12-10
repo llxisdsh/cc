@@ -56,7 +56,6 @@ const (
 	v6TagBits        = v6SlotsPerBucket * 8
 	v6TagMask        = (uint64(1) << v6TagBits) - 1
 	v6TagByteLow     = v6TagMask / 0xff
-	v6TagByteLow7    = v6TagByteLow * 0x7f
 	v6LaneMarkerMask = v6TagByteLow * 0x80
 
 	v6WritingShift = v6TagBits
@@ -1761,28 +1760,27 @@ func v6BumpCtrl(ctrl uint64) uint64 {
 
 //go:nosplit
 func v6SetTag(state uint64, lane uintptr, tag uint8) uint64 {
-	shift := lane << 3
-	mask := uint64(0xff) << shift
-	return (state &^ mask) | uint64(tag)<<shift
+	return setByte(state, tag, lane)
 }
 
 //go:nosplit
 func v6MatchBits(words uint64, tag uint8) uint64 {
 	// The match path verifies candidate lanes with the full key after taking a
 	// ctrl snapshot, so the fast SWAR zero check may return harmless false
-	// positives. Empty/deleted checks below need the exact variant because they
+	// positives. Empty/deleted checks below must be exact because they
 	// control probe termination and tombstone reuse.
 	return v6MaybeZeroByteBits(words ^ v6BroadcastTag(tag))
 }
 
 //go:nosplit
 func v6EmptyBits(words uint64) uint64 {
-	return v6ZeroByteBits(words)
+	// Empty (0) has bits 7 and 0 clear. Deleted (1) and full (0x80..0xff) do not.
+	return ^(words | words<<7) & v6LaneMarkerMask
 }
 
 //go:nosplit
 func v6DeletedBits(words uint64) uint64 {
-	return v6ZeroByteBits(words ^ v6BroadcastTag(v6TagDeleted))
+	return (words << 7) &^ words & v6LaneMarkerMask
 }
 
 // v6InsertLane prefers a deleted lane in the same bucket snapshot when the
@@ -1815,11 +1813,6 @@ func v6BroadcastTag(tag uint8) uint64 {
 //go:nosplit
 func v6MaybeZeroByteBits(words uint64) uint64 {
 	return (words - v6TagByteLow) &^ words & v6LaneMarkerMask
-}
-
-//go:nosplit
-func v6ZeroByteBits(words uint64) uint64 {
-	return ^(((words & v6TagByteLow7) + v6TagByteLow7) | words | v6TagByteLow7) & v6LaneMarkerMask
 }
 
 //go:nosplit

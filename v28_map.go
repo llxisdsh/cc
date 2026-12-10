@@ -1379,11 +1379,6 @@ func (table *v28Table[K, V]) entry(bucketIdx, lane uintptr) *v28Entry[K, V] {
 	return table.entries.At(bucketIdx*v28SlotsPerBucket + lane)
 }
 
-func v28BeginWrite(b *v28Bucket) (uint32, v28Status) {
-	ctrl := b.ctrl.Load()
-	return v28BeginWriteWithCtrl(b, ctrl)
-}
-
 func v28BeginWriteWithCtrl(b *v28Bucket, ctrl uint32) (uint32, v28Status) {
 	if ctrl&v28FrozenMask != 0 {
 		return 0, v28Frozen
@@ -1468,8 +1463,9 @@ func v28InsertLane(words archsimd.Uint8x32, empty uint32) (uintptr, bool) {
 
 //go:nosplit
 func v28FullBits(words archsimd.Uint8x32) uint32 {
-	// Full lanes are encoded as tags >= 2; empty is 0 and deleted is 1.
-	return words.Greater(archsimd.BroadcastUint8x32(v28TagDeleted)).ToBits() & v28LaneMask
+	// Unsigned min(tag, 1) leaves only empty and deleted tags unchanged.
+	// Mask off the four control bytes loaded along with the 28 tags.
+	return ^words.Min(archsimd.BroadcastUint8x32(v28TagDeleted)).Equal(words).ToBits() & v28LaneMask
 }
 
 // ============================================================================

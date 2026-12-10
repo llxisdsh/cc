@@ -213,6 +213,24 @@ func TestV28MapIntHashPartsAvoidsPowerOfTwoStrideClustering(t *testing.T) {
 	}
 }
 
+func TestV28FullBits(t *testing.T) {
+	b := newV28Table[int, int](v28MinBuckets).buckets.At(0)
+	b.ctrl.Store(0xff018002) // Control bytes share the SIMD load with the tags.
+	for seed := range 256 {
+		var want uint32
+		for i := range b.tags {
+			tag := uint8(seed + i*17)
+			b.tags[i] = tag
+			if tag > v28TagDeleted {
+				want |= 1 << i
+			}
+		}
+		if got := v28FullBits(v28LoadTagWords(b)); got != want {
+			t.Fatalf("seed %d: full lanes = %#x, want %#x", seed, got, want)
+		}
+	}
+}
+
 func TestV28MapHashPartsTagsAvoidReservedStates(t *testing.T) {
 	const mask = uintptr(1023)
 	for i := uintptr(0); i < 4096; i++ {
