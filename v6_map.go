@@ -146,21 +146,23 @@ type v6RebuildState struct {
 	latch Latch
 }
 
+// Writers check nextTable before probing. Keep it and the size counter's
+// base and mask in the first eight words, ahead of the copy counters.
 type v6Table[K comparable, V any] struct {
 	buckets      unsafeSlice[v6Bucket]
 	entries      unsafeSlice[SeqLockSlot[v6Entry[K, V]]]
 	mask         uintptr
 	probeLimit   uintptr
+	nextTable    atomic.Pointer[v6Table[K, V]]
 	stripeCap    int
-	growCap      int
 	size         PooledLocalCounterN
+	growCap      int
 	chunkSz      uintptr
 	chunks       uint32
 	allocating   atomic.Uint32
 	copyIdx      atomic.Uint32
 	copyDone     atomic.Uint32
 	copyMaxProbe atomic.Uintptr
-	nextTable    atomic.Pointer[v6Table[K, V]]
 }
 
 // v6Bucket stores the tags and control metadata unified in a single 64-bit word.

@@ -6,7 +6,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 )
+
+func TestOFHTTableLayout(t *testing.T) {
+	var table ofhtTable[int, int]
+	checkProbeTableLayout(t, unsafe.Sizeof(table), 12, unsafe.Offsetof(table.nextTable),
+		unsafe.Offsetof(table.size)+unsafe.Offsetof(table.size.mask), unsafe.Offsetof(table.copyIdx))
+}
 
 func TestOFHTMapBasic(t *testing.T) {
 	m := NewOFHTMap[string, int](WithCapacity(2))

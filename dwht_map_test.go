@@ -16,6 +16,8 @@ func TestDWHTSlotStorageLayout(t *testing.T) {
 	hint.Store(dwhtSlotLayoutUnknown)
 
 	table := newDWHTTable[int, int](128)
+	checkProbeTableLayout(t, unsafe.Sizeof(*table), 13, unsafe.Offsetof(table.nextTable),
+		unsafe.Offsetof(table.size)+unsafe.Offsetof(table.size.mask), unsafe.Offsetof(table.copyIdx))
 	if uintptr(table.slotsBase)&(dwhtSlotBytes-1) != 0 {
 		t.Fatalf("slotsBase=%#x is not %d-byte aligned", uintptr(table.slotsBase), dwhtSlotBytes)
 	}

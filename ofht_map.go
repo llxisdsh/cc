@@ -95,19 +95,21 @@ type OFHTMap[K comparable, V any] struct {
 	minLen    uintptr
 }
 
+// Keep slot lookup and size counter addressing in the first eight words.
+// Resize helpers update copyIdx and copyDone farther down the header.
 type ofhtTable[K comparable, V any] struct {
 	slots        unsafeSlice[ofhtSlot[K, V]]
 	mask         uintptr
 	probeLimit   uintptr
+	nextTable    atomic.Pointer[ofhtTable[K, V]]
 	stripeCap    int
-	growCap      int
 	size         PooledLocalCounterN
+	growCap      int
 	chunkSz      uintptr
 	chunks       uint32
-	allocating   atomic.Uint32 // 0: no one is allocating, 1: allocating
-	copyIdx      atomic.Uint32 // Next chunk index for cooperative resize
-	copyDone     atomic.Uint32 // Number of resize chunks completed
-	nextTable    atomic.Pointer[ofhtTable[K, V]]
+	allocating   atomic.Uint32  // 0: no one is allocating, 1: allocating
+	copyIdx      atomic.Uint32  // Next chunk index for cooperative resize
+	copyDone     atomic.Uint32  // Number of resize chunks completed
 	copyMaxProbe atomic.Uintptr // Max probe distance observed during resize copy
 }
 

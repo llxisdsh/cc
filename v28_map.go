@@ -112,21 +112,23 @@ type V28Map[K comparable, V any] struct {
 	minLen    uintptr
 }
 
+// Writers check nextTable before probing. Keep it and the size counter's
+// base and mask in the first eight words, ahead of the copy counters.
 type v28Table[K comparable, V any] struct {
 	buckets       unsafeSlice[v28Bucket]
 	entries       unsafeSlice[v28Entry[K, V]]
 	mask          uintptr
 	probeLimit    uintptr
+	nextTable     atomic.Pointer[v28Table[K, V]]
 	stripeCap     int
-	growCap       int
 	size          PooledLocalCounterN
+	growCap       int
 	chunkSz       uintptr
 	chunks        uint32
 	allocating    atomic.Uint32
 	copyIdx       atomic.Uint32
 	copyDone      atomic.Uint32
 	copyMaxProbe  atomic.Uintptr
-	nextTable     atomic.Pointer[v28Table[K, V]]
 	bucketBacking unsafe.Pointer
 }
 

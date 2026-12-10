@@ -611,6 +611,8 @@ func TestV28MapBucketAndEntryAlignment(t *testing.T) {
 		t.Fatalf("bucket size = %d, want 32", size)
 	}
 	table := newV28Table[int, int](v28MinBuckets)
+	checkProbeTableLayout(t, unsafe.Sizeof(*table), 14, unsafe.Offsetof(table.nextTable),
+		unsafe.Offsetof(table.size)+unsafe.Offsetof(table.size.mask), unsafe.Offsetof(table.copyIdx))
 	bucketBase := uintptr(unsafe.Pointer(table.buckets.At(0)))
 	align := size
 	if bucketBase&(uintptr(align)-1) != 0 {

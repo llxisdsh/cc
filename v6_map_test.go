@@ -1253,12 +1253,26 @@ func TestV6MapClearDuringConcurrentWrites(t *testing.T) {
 	}
 }
 
+// The first eight words hold the probe fields, the resize pointer and the
+// counter base/mask. Check offsets without assuming heap cache-line alignment.
+func checkProbeTableLayout(t *testing.T, size, wordFields, next, counterMask, copyIdx uintptr) {
+	t.Helper()
+	const prefix = 8 * pointerSize
+	// chunks, allocating, copyIdx and copyDone are 32-bit on every platform.
+	wantSize := wordFields*pointerSize + 4*unsafe.Sizeof(uint32(0))
+	if size != wantSize || next >= prefix || counterMask+pointerSize > prefix || copyIdx < next+prefix {
+		t.Fatalf("table size=%d (want %d) nextTable=%d size.mask=%d copyIdx=%d (hot prefix %d bytes)", size, wantSize, next, counterMask, copyIdx, prefix)
+	}
+}
+
 func TestV6MapBucketAndEntryLayout(t *testing.T) {
 	size := unsafe.Sizeof(v6Bucket{})
 	if size != 8 {
 		t.Fatalf("bucket size = %d, want 8", size)
 	}
 	table := newV6Table[int, int](v6MinBuckets)
+	checkProbeTableLayout(t, unsafe.Sizeof(*table), 13, unsafe.Offsetof(table.nextTable),
+		unsafe.Offsetof(table.size)+unsafe.Offsetof(table.size.mask), unsafe.Offsetof(table.copyIdx))
 	bucketBase := uintptr(unsafe.Pointer(table.buckets.At(0)))
 	if uintptr(unsafe.Pointer(table.buckets.At(1)))-bucketBase != size {
 		t.Fatal("bucket stride mismatch")
