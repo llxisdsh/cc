@@ -512,6 +512,39 @@ func TestDWHTMapSameKeyTombstoneReuse(t *testing.T) {
 	}
 }
 
+func TestDWHTMapDeleteReleasesValuePointers(t *testing.T) {
+	if !dwhtEnableSameKeyTombstoneReuse {
+		t.Skip("same-key tombstone reuse disabled")
+	}
+	checkDWHTTombstone(t, [2]int{1, 2}, true)
+	checkDWHTTombstone(t, struct{ p *int }{new(int)}, false)
+}
+
+func checkDWHTTombstone[V comparable](t *testing.T, value V, reuse bool) {
+	t.Helper()
+	m := NewDWHTMap[int, V](WithKeyHasher(func(int, uintptr) uintptr { return 0 }))
+	const key = 7
+	for _, compare := range []bool{false, true} {
+		m.Store(key, value)
+		slot := m.table.Load().slot(0)
+		old := atomic.LoadPointer(&slot.entry)
+		if compare {
+			if !m.CompareAndDelete(key, value) {
+				t.Fatal("CompareAndDelete failed")
+			}
+		} else if got, ok := m.LoadAndDelete(key); !ok || got != value {
+			t.Fatalf("LoadAndDelete returned (%v, %v)", got, ok)
+		}
+		tomb := (*dwhtEntry[int, V])(atomic.LoadPointer(&slot.entry))
+		if tomb == nil || tomb.key != key || (unsafe.Pointer(tomb) == old) != reuse {
+			t.Fatalf("value %T, compare=%v: expected tombstone reuse=%v with key %d", value, compare, reuse, key)
+		}
+		if !reuse && tomb.val != *new(V) {
+			t.Fatalf("tombstone retained value of type %T", value)
+		}
+	}
+}
+
 func TestDWHTMapLongProbeLimitSurvivesResize(t *testing.T) {
 	m := NewDWHTMap[int, int](
 		WithCapacity(1),

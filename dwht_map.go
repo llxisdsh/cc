@@ -86,15 +86,16 @@ const (
 // This implementation is built only for !race amd64/arm64 targets with DWCAS
 // support; other builds expose DWHTMap as an alias of [Map].
 type DWHTMap[K comparable, V any] struct {
-	_         noCopy
-	table     atomic.Pointer[dwhtTable[K, V]]
-	initState atomic.Uint32
-	intKey    bool
-	canDedup  bool
-	seed      uintptr
-	keyHash   HashFunc
-	valEqual  EqualFunc
-	minLen    uintptr
+	_              noCopy
+	table          atomic.Pointer[dwhtTable[K, V]]
+	initState      atomic.Uint32
+	intKey         bool
+	canDedup       bool
+	valHasPointers bool
+	seed           uintptr
+	keyHash        HashFunc
+	valEqual       EqualFunc
+	minLen         uintptr
 }
 
 // Keep slot lookup and size counter addressing in the first eight words.
@@ -139,8 +140,9 @@ type dwhtSlotView struct {
 	entry unsafe.Pointer
 }
 
-// A delete replaces a full entry's pointer with a zero-valued tombstone.
-// Only return a payload observed under one version of the control word.
+// Reading ctrl and entry takes two loads. A delete between them can expose
+// a tombstone under the old full state. Retry this slot on a version change
+// so a concurrent reinsertion is checked too.
 func (slot *dwhtSlotView) fullEntry(ctrl uint64) unsafe.Pointer {
 	entry := atomic.LoadPointer(&slot.entry)
 	if atomic.LoadUint64(&slot.ctrl) != ctrl {
@@ -242,6 +244,7 @@ func (m *DWHTMap[K, V]) init(cfg *MapConfig) {
 		m.valEqual = cfg.valEqual
 	}
 	m.canDedup = canDedupValue[V](m.valEqual, cfg.valEqual)
+	m.valHasPointers = iTypeOf((map[K]V)(nil)).MapType().Elem.PtrBytes != 0
 
 	m.seed = uintptr(rand.Uint64())
 	m.minLen = dwhtCalcSlotLen(cfg.capacity)
@@ -720,6 +723,19 @@ func (m *DWHTMap[K, V]) loadAndUpdateIn(
 	return dwhtStoreOK, *new(V), false
 }
 
+// Readers may still hold e after deletion, so it must remain immutable.
+// Keep the key for revival. A pointer-bearing value needs a fresh key-only
+// tombstone so the slot releases the value's references.
+func (m *DWHTMap[K, V]) tombstoneEntry(e *dwhtEntry[K, V]) unsafe.Pointer {
+	if !dwhtEnableSameKeyTombstoneReuse {
+		return nil
+	}
+	if m.valHasPointers {
+		return unsafe.Pointer(&dwhtEntry[K, V]{key: e.key})
+	}
+	return unsafe.Pointer(e)
+}
+
 func (m *DWHTMap[K, V]) deleteFrom(
 	table *dwhtTable[K, V],
 	key *K,
@@ -753,12 +769,7 @@ func (m *DWHTMap[K, V]) deleteFrom(
 			if needValue {
 				prev = e.val
 			}
-			var deletedEntry unsafe.Pointer
-			if dwhtEnableSameKeyTombstoneReuse {
-				// Keep only the key attached to the tombstone. The old value can
-				// be released while the key still prevents arbitrary reuse.
-				deletedEntry = unsafe.Pointer(&dwhtEntry[K, V]{key: e.key})
-			}
+			deletedEntry := m.tombstoneEntry(e)
 			if !asm.DWCAS(unsafe.Pointer(slot), ctrl, entry, newCtrl, deletedEntry) {
 				probe--
 				continue
@@ -862,12 +873,7 @@ func (m *DWHTMap[K, V]) compareAndDeleteIn(
 			}
 
 			newCtrl := dwhtCtrlDelete(ctrl)
-			var deletedEntry unsafe.Pointer
-			if dwhtEnableSameKeyTombstoneReuse {
-				// Keep only the key attached to the tombstone for the same reason
-				// as deleteFrom: only the original key may revive this slot.
-				deletedEntry = unsafe.Pointer(&dwhtEntry[K, V]{key: e.key})
-			}
+			deletedEntry := m.tombstoneEntry(e)
 			if !asm.DWCAS(unsafe.Pointer(slot), ctrl, entry, newCtrl, deletedEntry) {
 				probe--
 				continue
