@@ -1369,16 +1369,14 @@ func (m *Map[K, V]) copyBucket(
 	oldLen, baseLen uintptr,
 	newTable *mapTable,
 ) {
-	// A rehashed NaN can change every bit. Keep the low bits owned by this
-	// copier so that workers never write the same destination bucket.
+	// Copiers write destination buckets without locking them. Keep the low
+	// bits from i because Go can hash the same NaN differently on each call.
+	// Only the routing bits added by a grow may come from the new hash.
 	growMask := newTable.mask &^ (baseLen - 1)
 	var copied uintptr
 	for i := start; i < end; i++ {
 		// Visit all source buckets that map to this destination bucket.
 		// In Grow, runs once. In Shrink, runs twice (usually).
-		// Shrink could avoid rehashing by using destination i and recovering h2
-		// from source meta, but keeping one loop avoids a grow-path branch or a
-		// duplicated migration body.
 		for srcIdx := i; srcIdx < oldLen; srcIdx += baseLen {
 			srcB := table.buckets.At(srcIdx)
 			srcB.Lock()
@@ -1388,29 +1386,26 @@ func (m *Map[K, V]) copyBucket(
 				for marked := meta & metaMask; marked != 0; marked &= marked - 1 {
 					j := firstMarkedByteIndex(marked)
 					ePtr := *b.At(j)
-					var h1v uintptr
-					var h2v uint8
-					if cacheHash[K]() {
-						hash := (*entryWithHash[K, V])(ePtr).hash
+					// Preserve the fingerprint stored when the entry was inserted.
+					// Shrinking folds all source buckets in this group into i.
+					h2v := uint8(meta >> ((j & 7) << 3))
+					idx := i
+					if growMask != 0 {
+						var hash uintptr
+						switch {
+						case cacheHash[K]():
+							hash = (*entryWithHash[K, V])(ePtr).hash
+						case m.intKey:
+							hash = intHash[K](noescape(unsafe.Pointer(&(*entryNoHash[K, V])(ePtr).key)))
+						default:
+							hash = m.keyHash(noescape(unsafe.Pointer(&(*entryNoHash[K, V])(ePtr).key)), m.seed)
+						}
+						h1v := h1(hash)
 						if m.intKey {
 							h1v = hash / entriesPerBucket
-							h2v = h2(hash ^ (hash >> 16))
-						} else {
-							h1v = h1(hash)
-							h2v = h2(hash)
 						}
-					} else {
-						if m.intKey {
-							hash := intHash[K](noescape(unsafe.Pointer(&(*entryNoHash[K, V])(ePtr).key)))
-							h1v = hash / entriesPerBucket
-							h2v = h2(hash ^ (hash >> 16))
-						} else {
-							hash := m.keyHash(noescape(unsafe.Pointer(&(*entryNoHash[K, V])(ePtr).key)), m.seed)
-							h1v = h1(hash)
-							h2v = h2(hash)
-						}
+						idx |= h1v & growMask
 					}
-					idx := i | (h1v & growMask)
 					destB := newTable.buckets.At(idx)
 					// Append entry to the destination bucket
 					for {

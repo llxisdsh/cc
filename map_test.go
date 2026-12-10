@@ -5156,6 +5156,36 @@ func TestResizeLenPreservesGrowReserveWithNegativeSample(t *testing.T) {
 	}
 }
 
+func TestMapShrinkReusesStoredHashTags(t *testing.T) {
+	var hashes atomic.Int64
+	m := NewMap[int, int](WithKeyHasher(func(k int, seed uintptr) uintptr {
+		hashes.Add(1)
+		return murmur3Finalizer(k, seed)
+	}))
+	m.Grow(8192)
+	const n = 256
+	for k := range n {
+		m.Store(k, k+1)
+	}
+	before := (*mapTable)(loadPtr(&m.table)).mask
+	hashes.Store(0)
+	m.Shrink()
+	if after := (*mapTable)(loadPtr(&m.table)).mask; after >= before {
+		t.Fatalf("bucket mask did not shrink: %d -> %d", before, after)
+	}
+	if got := hashes.Load(); got != 0 {
+		t.Fatalf("Shrink hashed %d entries", got)
+	}
+	if got := m.Size(); got != n {
+		t.Fatalf("size after shrinking = %d, want %d", got, n)
+	}
+	for k := range n {
+		if got, ok := m.Load(k); !ok || got != k+1 {
+			t.Fatalf("Load(%d) = (%d, %v), want (%d, true)", k, got, ok, k+1)
+		}
+	}
+}
+
 func TestMapShrink_Basic(t *testing.T) {
 	m := NewMap[string, int]()
 
