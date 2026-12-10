@@ -224,102 +224,27 @@ type SeqLockSlot[T any] struct {
 }
 
 // ReadUnfenced copies the value from the slot.
-// It uses acquire loads on weak memory models to order payload reads before validation.
+// On weak memory models, acquire loads order payload reads before validation.
 // Must be called within a SeqLock read transaction or under a lock.
-//
-//go:nosplit
 func (slot *SeqLockSlot[T]) ReadUnfenced() (v T) {
-	if !isTSO_ {
-		if unsafe.Sizeof(slot.buf) == 0 {
-			return v
-		}
-
-		ws := unsafe.Sizeof(uintptr(0))
-		sz := unsafe.Sizeof(slot.buf)
-		al := unsafe.Alignof(slot.buf)
-		if al >= ws && sz%ws == 0 {
-			n := sz / ws
-			switch n {
-			case 1:
-				u := atomic.LoadUintptr((*uintptr)(unsafe.Pointer(&slot.buf)))
-				*(*uintptr)(unsafe.Pointer(&v)) = u
-			case 2:
-				p := (*[2]uintptr)(unsafe.Pointer(&slot.buf))
-				q := (*[2]uintptr)(unsafe.Pointer(&v))
-				q[0] = atomic.LoadUintptr(&p[0])
-				q[1] = atomic.LoadUintptr(&p[1])
-			case 3:
-				p := (*[3]uintptr)(unsafe.Pointer(&slot.buf))
-				q := (*[3]uintptr)(unsafe.Pointer(&v))
-				q[0] = atomic.LoadUintptr(&p[0])
-				q[1] = atomic.LoadUintptr(&p[1])
-				q[2] = atomic.LoadUintptr(&p[2])
-			case 4:
-				p := (*[4]uintptr)(unsafe.Pointer(&slot.buf))
-				q := (*[4]uintptr)(unsafe.Pointer(&v))
-				q[0] = atomic.LoadUintptr(&p[0])
-				q[1] = atomic.LoadUintptr(&p[1])
-				q[2] = atomic.LoadUintptr(&p[2])
-				q[3] = atomic.LoadUintptr(&p[3])
-			case 5:
-				p := (*[5]uintptr)(unsafe.Pointer(&slot.buf))
-				q := (*[5]uintptr)(unsafe.Pointer(&v))
-				q[0] = atomic.LoadUintptr(&p[0])
-				q[1] = atomic.LoadUintptr(&p[1])
-				q[2] = atomic.LoadUintptr(&p[2])
-				q[3] = atomic.LoadUintptr(&p[3])
-				q[4] = atomic.LoadUintptr(&p[4])
-			case 6:
-				p := (*[6]uintptr)(unsafe.Pointer(&slot.buf))
-				q := (*[6]uintptr)(unsafe.Pointer(&v))
-				q[0] = atomic.LoadUintptr(&p[0])
-				q[1] = atomic.LoadUintptr(&p[1])
-				q[2] = atomic.LoadUintptr(&p[2])
-				q[3] = atomic.LoadUintptr(&p[3])
-				q[4] = atomic.LoadUintptr(&p[4])
-				q[5] = atomic.LoadUintptr(&p[5])
-			case 7:
-				p := (*[7]uintptr)(unsafe.Pointer(&slot.buf))
-				q := (*[7]uintptr)(unsafe.Pointer(&v))
-				q[0] = atomic.LoadUintptr(&p[0])
-				q[1] = atomic.LoadUintptr(&p[1])
-				q[2] = atomic.LoadUintptr(&p[2])
-				q[3] = atomic.LoadUintptr(&p[3])
-				q[4] = atomic.LoadUintptr(&p[4])
-				q[5] = atomic.LoadUintptr(&p[5])
-				q[6] = atomic.LoadUintptr(&p[6])
-			case 8:
-				p := (*[8]uintptr)(unsafe.Pointer(&slot.buf))
-				q := (*[8]uintptr)(unsafe.Pointer(&v))
-				q[0] = atomic.LoadUintptr(&p[0])
-				q[1] = atomic.LoadUintptr(&p[1])
-				q[2] = atomic.LoadUintptr(&p[2])
-				q[3] = atomic.LoadUintptr(&p[3])
-				q[4] = atomic.LoadUintptr(&p[4])
-				q[5] = atomic.LoadUintptr(&p[5])
-				q[6] = atomic.LoadUintptr(&p[6])
-				q[7] = atomic.LoadUintptr(&p[7])
-			default:
-				src := unsafe.Pointer(&slot.buf)
-				dst := unsafe.Pointer(&v)
-				for i := range n {
-					offset := i * ws
-					*(*uintptr)(unsafe.Add(dst, offset)) = atomic.LoadUintptr((*uintptr)(unsafe.Add(src, offset)))
-				}
-			}
-			return v
-		}
-		// The slot is word-aligned and padded to a whole word. The result
-		// can be smaller or less aligned, so copy only its actual bytes.
-		for off := uintptr(0); off < sz; off += ws {
-			word := atomic.LoadUintptr((*uintptr)(unsafe.Add(unsafe.Pointer(slot), off)))
-			n := min(ws, sz-off)
-			dst := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(&v), off)), n)
-			copy(dst, unsafe.Slice((*byte)(unsafe.Pointer(&word)), n))
-		}
-		return v
+	// Keep this method stack-splittable. An interface call returning a large T
+	// can exceed the nosplit stack budget.
+	if isTSO_ {
+		return slot.buf
 	}
-	return slot.buf
+	// Load aligned words from the padded slot. The result can have weaker
+	// alignment and a partial final word, so copy its bytes in native order.
+	const ws = unsafe.Sizeof(uintptr(0))
+	for off := uintptr(0); off < unsafe.Sizeof(v); off += ws {
+		word := atomic.LoadUintptr((*uintptr)(unsafe.Add(unsafe.Pointer(slot), off)))
+		dst := unsafe.Add(unsafe.Pointer(&v), off)
+		if tail := unsafe.Sizeof(v) % ws; tail != 0 && off == unsafe.Sizeof(v)-tail {
+			copy(unsafe.Slice((*byte)(dst), tail), (*[ws]byte)(unsafe.Pointer(&word))[:])
+		} else {
+			*(*[ws]byte)(dst) = *(*[ws]byte)(unsafe.Pointer(&word))
+		}
+	}
+	return v
 }
 
 // WriteUnfenced writes v into buf via a plain typed assignment.

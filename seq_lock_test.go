@@ -737,10 +737,34 @@ func TestSeqlock_UnfencedCopy_PointerStruct_Finalizer_HardPressure(t *testing.T)
 }
 
 func TestSeqLockSlotShortAndUnalignedPayloads(t *testing.T) {
+	checkSeqLockSlot(t, struct{}{})
 	checkSeqLockSlot(t, byte(0xa5))
 	checkSeqLockSlot(t, [3]byte{1, 2, 3})
 	checkSeqLockSlot(t, struct{ A, B uint32 }{0x01234567, 0x89abcdef})
 	checkSeqLockSlot(t, [9]byte{1, 2, 3, 4, 5, 6, 7, 8, 9})
+}
+
+type largeSeqSlotValue struct {
+	data [1025]byte
+	ptr  *int
+}
+
+// Keep the interface call so the test also links the out-of-line reader.
+//
+//go:noinline
+func readLargeSeqSlot(r interface{ ReadUnfenced() largeSeqSlotValue }) largeSeqSlotValue {
+	return r.ReadUnfenced()
+}
+
+func TestSeqLockSlotLargeInterfaceRead(t *testing.T) {
+	n := 7
+	want := largeSeqSlotValue{ptr: &n}
+	want.data[0], want.data[len(want.data)-1] = 1, 2
+	var slot SeqLockSlot[largeSeqSlotValue]
+	slot.WriteUnfenced(want)
+	if got := readLargeSeqSlot(&slot); got != want {
+		t.Fatal("large slot read lost its pointer or payload")
+	}
 }
 
 func checkSeqLockSlot[T comparable](t *testing.T, want T) {
