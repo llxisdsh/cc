@@ -697,6 +697,32 @@ func TestFunnelMap_ConcurrentRange(t *testing.T) {
 	wg.Wait()
 }
 
+func TestFunnelMapStoreOverflowWithVacantInlineSlot(t *testing.T) {
+	m := NewFunnelMap[int, int](WithKeyHasher(func(int, uintptr) uintptr { return 0 }))
+	const overflowKey = int(fEntriesPerBucket)
+	for k := 0; k <= overflowKey; k++ {
+		m.Store(k, k)
+	}
+	m.Store(overflowKey, 11) // full root
+	if got, ok := m.Load(overflowKey); !ok || got != 11 {
+		t.Fatalf("update with full root: Load(%d) = (%d, %t)", overflowKey, got, ok)
+	}
+	m.Delete(0)
+	m.Store(overflowKey, 12) // vacant slot, existing overflow key
+	m.Store(0, 13)           // vacant slot, absent key
+	seen := make(map[int]int)
+	m.Range(func(k, v int) bool {
+		if _, ok := seen[k]; ok {
+			t.Fatalf("duplicate key %d", k)
+		}
+		seen[k] = v
+		return true
+	})
+	if len(seen) != overflowKey+1 || m.Size() != len(seen) || seen[overflowKey] != 12 || seen[0] != 13 {
+		t.Fatalf("after overflow updates: entries=%v Size=%d", seen, m.Size())
+	}
+}
+
 func TestFunnelMapComputeRangeOverflow(t *testing.T) {
 	m := NewFunnelMap[float64, int](WithKeyHasher(func(float64, uintptr) uintptr { return 0 }))
 	const n = 32

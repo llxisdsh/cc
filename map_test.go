@@ -3121,6 +3121,47 @@ func TestMap_EmptyStringKey(t *testing.T) {
 	}
 }
 
+func TestMapComputeRangeWithEmptyRoots(t *testing.T) {
+	type iterable interface {
+		Store(int, int)
+		Delete(int)
+		Size() int
+		ComputeRange(func(*MapEntry[int, int]) bool)
+	}
+	// Leave live keys beyond the first bucket after deleting every inline
+	// entry. Empty roots can be skipped, but the overflow must still be visited.
+	opts := []func(*MapConfig){WithCapacity(1024), WithKeyHasher(func(int, uintptr) uintptr { return 0 })}
+	for name, m := range map[string]iterable{
+		"Map": NewMap[int, int](opts...), "FunnelMap": NewFunnelMap[int, int](opts...),
+		"FlatMap": NewFlatMap[int, int](opts...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			const n = 16
+			for k := range n {
+				m.Store(k, k)
+			}
+			for k := range n - 2 {
+				m.Delete(k)
+			}
+			for pass := range 2 {
+				calls := 0
+				m.ComputeRange(func(e *MapEntry[int, int]) bool {
+					if k := e.Key(); (k != n-2 && k != n-1) || e.Value() != k {
+						t.Fatalf("unexpected entry (%d, %d)", k, e.Value())
+					}
+					calls++
+					e.Delete()
+					return false
+				})
+				if calls != 1 || m.Size() != 1-pass {
+					t.Fatalf("pass %d: calls=%d size=%d", pass, calls, m.Size())
+				}
+			}
+			m.ComputeRange(func(*MapEntry[int, int]) bool { t.Fatal("visited an empty map"); return false })
+		})
+	}
+}
+
 func TestMapOrdinaryWritesWithInterfaceValues(t *testing.T) {
 	testInterfaceValueWrites[any](t, []int{1}, []int{2})
 	type record struct{ Fields [1]any }
@@ -7174,6 +7215,27 @@ func TestMapShrinkAfterRebuildWrites(t *testing.T) {
 	<-done
 	if got, want := (*mapTable)(m.table).mask+1, calcTableLen(n); got != want {
 		t.Fatalf("Shrink after Rebuild: %d buckets, want %d for %d live entries", got, want, n)
+	}
+}
+
+func TestMapComputeRangeWaitsForRebuildOnEmptyTable(t *testing.T) {
+	var m Map[int, int]
+	visited := make(chan int, 1)
+	m.Rebuild(func(r *MapRebuild[int, int]) {
+		rs := (*rebuildState)(loadPtr(&m.rs))
+		go func() {
+			sum := 0
+			m.ComputeRange(func(e *MapEntry[int, int]) bool {
+				sum += e.Value()
+				return true
+			})
+			visited <- sum
+		}()
+		waitForCondition(t, func() bool { return rs.latch.state.Load() >= latchOneWaiter || len(visited) != 0 })
+		r.Store(1, 42)
+	})
+	if got := <-visited; got != 42 {
+		t.Fatalf("ComputeRange saw sum %d after Rebuild, want 42", got)
 	}
 }
 

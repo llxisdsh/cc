@@ -309,14 +309,14 @@ slowPath:
 			}
 		}
 	}
-	var overflow bool
-	if meta&opNextMask != 0 {
-		_, overflow = table.overflow.Load(key)
-	}
-
-	if !overflow {
-		// Insert into empty slot
-		if empty := (^meta) & fMetaMask; empty != 0 {
+	if empty := (^meta) & fMetaMask; empty != 0 {
+		// A vacant inline slot may have opened after this key overflowed.
+		// A full root routes both inserts and updates straight to the skip list.
+		var inOverflow bool
+		if meta&opNextMask != 0 {
+			_, inOverflow = table.overflow.Load(key)
+		}
+		if !inOverflow {
 			// publish pointer first, then meta; readers check meta before
 			// pointer so they won't observe a partially-initialized entry,
 			// and this reduces the window where meta is visible but pointer is
@@ -914,6 +914,9 @@ restart:
 
 	for i := uintptr(0); i <= table.mask; i++ {
 		b := table.buckets.At(i)
+		if loadUint64(&b.meta) == metaEmpty && loadPtr(&m.rs) == nil && loadPtr(&m.table) == unsafe.Pointer(table) {
+			continue
+		}
 		if !lockRoot(b) {
 			goto restart
 		}
@@ -1025,7 +1028,7 @@ func (m *FunnelMap[K, V]) Grow(sizeAdd int) {
 // always executes regardless of WithAutoShrink.
 func (m *FunnelMap[K, V]) Shrink() {
 	table := (*funnelTable[K, V])(loadPtr(&m.table))
-	if table == nil {
+	if table == nil || table.mask+1 <= m.minLen {
 		return
 	}
 	m.doResize(mapShrinkHint, 0)

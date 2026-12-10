@@ -57,6 +57,8 @@ func WithCapacity(cap int) func(*MapConfig) {
 // WithAutoShrink configures automatic map shrinking when the load factor
 // falls below the threshold (default: 1/shrinkFraction).
 // Disabled by default to prioritize performance.
+// The V6-backed [FlatMap] retains capacity during automatic compaction.
+// Call its Shrink method to release excess capacity.
 func WithAutoShrink() func(*MapConfig) {
 	return func(c *MapConfig) {
 		c.autoShrink = true

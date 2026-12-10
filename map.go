@@ -964,6 +964,11 @@ restart:
 
 	for i := uintptr(0); i <= table.mask; i++ {
 		root := table.buckets.At(i)
+		// Zero metadata also rules out an overflow chain and an active writer.
+		if loadUint64(&root.meta) == metaEmpty && (ignoreRebuildState ||
+			loadPtr(&m.rs) == nil && loadPtr(&m.table) == unsafe.Pointer(table)) {
+			continue
+		}
 		root.Lock()
 
 		if !ignoreRebuildState {
@@ -1078,7 +1083,7 @@ func (m *Map[K, V]) Grow(sizeAdd int) {
 // always executes regardless of WithAutoShrink.
 func (m *Map[K, V]) Shrink() {
 	table := (*mapTable)(loadPtr(&m.table))
-	if table == nil {
+	if table == nil || table.mask+1 <= m.minLen {
 		return
 	}
 	m.doResize(mapShrinkHint, 0)

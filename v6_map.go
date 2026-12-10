@@ -595,7 +595,11 @@ restart:
 		}
 		b := table.buckets.At(i)
 	retryBucket:
-		ctrl, status := v6BeginWrite(b)
+		ctrl := b.state.Load()
+		if ctrl&(v6LaneMarkerMask|v6WritingMask|v6FrozenMask) == 0 {
+			continue // Nothing to visit. Active writers and freezes still require coordination.
+		}
+		ctrl, status := v6BeginWriteWithCtrl(b, ctrl)
 		if status != v6OK {
 			if status == v6Retry {
 				goto retryBucket
@@ -1705,11 +1709,6 @@ func (table *v6Table[K, V]) entry(bucketIdx, lane uintptr) *SeqLockSlot[v6Entry[
 	return table.entries.At(bucketIdx*v6SlotsPerBucket + lane)
 }
 
-func v6BeginWrite(b *v6Bucket) (uint64, v6Status) {
-	ctrl := b.state.Load()
-	return v6BeginWriteWithCtrl(b, ctrl)
-}
-
 func v6BeginWriteWithCtrl(b *v6Bucket, ctrl uint64) (uint64, v6Status) {
 	if ctrl&v6FrozenMask != 0 {
 		return 0, v6Frozen
@@ -1740,8 +1739,9 @@ func v6FreezeAndLoadTags(b *v6Bucket) uint64 {
 		if ctrl&v6WritingMask != 0 {
 			continue
 		}
-		if b.state.CompareAndSwap(ctrl, ctrl|v6WritingMask) {
-			b.state.Store(v6BumpCtrl(ctrl | v6FrozenMask))
+		// Freezing changes only the control word. This CAS excludes a writer
+		// claiming the same snapshot and publishes the final tags in one step.
+		if b.state.CompareAndSwap(ctrl, v6BumpCtrl(ctrl|v6FrozenMask)) {
 			return ctrl
 		}
 	}

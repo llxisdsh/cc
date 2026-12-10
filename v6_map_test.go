@@ -1270,6 +1270,29 @@ func TestV6MapBucketAndEntryLayout(t *testing.T) {
 	}
 }
 
+func TestV6MapFrozenBucketRemainsReadable(t *testing.T) {
+	m := NewFlatMap[int, int](WithKeyHasher(func(int, uintptr) uintptr { return 0 }))
+	m.Store(1, 11)
+	m.Store(2, 22)
+	m.Delete(2)
+	b := m.table.Load().buckets.At(0)
+	before := b.state.Load()
+	tags := v6FreezeAndLoadTags(b)
+	frozen := b.state.Load()
+	if tags&v6TagMask != before&v6TagMask || frozen&(v6FrozenMask|v6WritingMask) != v6FrozenMask {
+		t.Fatalf("freeze: before=%#x returned=%#x frozen=%#x", before, tags, frozen)
+	}
+	if _, status := v6BeginWriteWithCtrl(b, before); status == v6OK {
+		t.Fatal("writer acquired a frozen bucket using its pre-freeze snapshot")
+	}
+	if v, ok := m.Load(1); !ok || v != 11 {
+		t.Fatalf("Load(1) after freeze = (%d, %t)", v, ok)
+	}
+	if _, ok := m.Load(2); ok {
+		t.Fatal("deleted key reappeared after freeze")
+	}
+}
+
 func TestV6MapShrinkWithInFlightInserts(t *testing.T) {
 	m := NewFlatMap[int, int](WithKeyHasher(func(k int, _ uintptr) uintptr { return uintptr(k) << 7 }))
 	m.Grow(8192)
