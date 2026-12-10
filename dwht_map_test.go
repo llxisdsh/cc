@@ -507,6 +507,9 @@ func TestDWHTMapSameKeyTombstoneReuse(t *testing.T) {
 	if slotLen := table.mask + 1; slotLen != dwhtMinSlots {
 		t.Fatalf("same-key tombstone churn grew table to %d slots, want %d", slotLen, dwhtMinSlots)
 	}
+	if occupied := table.size.Value(dwhtCntOccupied); occupied != 1 {
+		t.Fatalf("occupied slots after reviving one key = %d, want 1", occupied)
+	}
 }
 
 func TestDWHTMapLongProbeLimitSurvivesResize(t *testing.T) {

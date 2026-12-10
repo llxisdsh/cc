@@ -48,7 +48,7 @@ const (
 	// If this mask is too large, the table could fill up
 	// or hit the probe threshold before sampling the global size in highly
 	// concurrent cold starts.
-	ofhtGrowCheckMask = ofhtMinSlots/8 - 1 // Checks every 8th local insert
+	ofhtGrowCheckMask = ofhtMinSlots/8 - 1
 )
 
 // OFHTMap is an experimental optimistic flat hash table.
@@ -270,7 +270,6 @@ func (m *OFHTMap[K, V]) Store(key K, value V) {
 		status, _, _ := m.storeInto(table, &key, &value, h, false)
 		switch status {
 		case ofhtStoreOK:
-			m.resizeIfNeeded(table)
 			return
 		case ofhtStoreFrozen:
 			table = m.helpResize(table)
@@ -301,9 +300,6 @@ func (m *OFHTMap[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 		status, actual, loaded := m.storeInto(table, &key, &value, h, true)
 		switch status {
 		case ofhtStoreOK:
-			if !loaded {
-				m.resizeIfNeeded(table)
-			}
 			return actual, loaded
 		case ofhtStoreFrozen:
 			table = m.helpResize(table)
@@ -634,7 +630,12 @@ func (m *OFHTMap[K, V]) storeInto(
 			slot.key.WriteUnfenced(*key)
 			slot.val.WriteUnfenced(*val)
 			slot.ctrl.Store(ofhtCtrlInsert(busyCtrl, h))
-			table.size.Add(ofhtCntOccupied, 1)
+			// Tombstones already count as occupied. Sample the shard
+			// updated by Add. A later Get could use a different P.
+			local := table.size.Add(ofhtCntOccupied, 1)
+			if local&ofhtGrowCheckMask == 0 && int(local) >= table.stripeCap {
+				m.resizeIfNeeded(table)
+			}
 			return ofhtStoreOK, *val, false
 		}
 	}
@@ -873,13 +874,6 @@ func (m *OFHTMap[K, V]) compareAndDeleteIn(
 }
 
 func (m *OFHTMap[K, V]) resizeIfNeeded(table *ofhtTable[K, V]) {
-	localSize := int(table.size.Get(ofhtCntOccupied))
-	if localSize&ofhtGrowCheckMask != 0 {
-		return
-	}
-	if localSize < table.stripeCap {
-		return
-	}
 	if ofhtEnableStoreInGrow {
 		if table.allocating.Load() != 0 {
 			return

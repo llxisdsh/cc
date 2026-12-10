@@ -50,7 +50,7 @@ const (
 	// If this mask is too large, the table could fill up
 	// or hit the probe threshold before sampling the global size in highly
 	// concurrent cold starts.
-	dwhtGrowCheckMask = dwhtMinSlots/8 - 1 // Checks every 8th local insert
+	dwhtGrowCheckMask = dwhtMinSlots/8 - 1
 )
 
 // DWHTMap is an experimental double-word-CAS hash table.
@@ -308,7 +308,6 @@ func (m *DWHTMap[K, V]) Store(key K, value V) {
 		status, _, _ := m.storeInto(table, &key, &value, h, false)
 		switch status {
 		case dwhtStoreOK:
-			m.resizeIfNeeded(table)
 			return
 		case dwhtStoreFrozen:
 			table = m.helpResize(table)
@@ -339,9 +338,6 @@ func (m *DWHTMap[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 		status, actual, loaded := m.storeInto(table, &key, &value, h, true)
 		switch status {
 		case dwhtStoreOK:
-			if !loaded {
-				m.resizeIfNeeded(table)
-			}
 			return actual, loaded
 		case dwhtStoreFrozen:
 			table = m.helpResize(table)
@@ -662,7 +658,12 @@ func (m *DWHTMap[K, V]) storeInto(
 				probe--
 				continue
 			}
-			table.size.Add(dwhtCntOccupied, 1)
+			// Tombstones already count as occupied. Sample the shard
+			// updated by Add. A later Get could use a different P.
+			local := table.size.Add(dwhtCntOccupied, 1)
+			if local&dwhtGrowCheckMask == 0 && int(local) >= table.stripeCap {
+				m.resizeIfNeeded(table)
+			}
 			return dwhtStoreOK, *val, false
 		}
 	}
@@ -882,13 +883,6 @@ func (m *DWHTMap[K, V]) compareAndDeleteIn(
 }
 
 func (m *DWHTMap[K, V]) resizeIfNeeded(table *dwhtTable[K, V]) {
-	localSize := int(table.size.Get(dwhtCntOccupied))
-	if localSize&dwhtGrowCheckMask != 0 {
-		return
-	}
-	if localSize < table.stripeCap {
-		return
-	}
 	if dwhtEnableStoreInGrow {
 		if table.allocating.Load() != 0 {
 			return
