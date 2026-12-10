@@ -17,17 +17,20 @@ import (
 //go:linkname runtime_cheaprand runtime.cheaprand
 func runtime_cheaprand() uint32
 
-// getMemUsage gets current memory usage (MB)
+// getMemUsage samples allocated Go heap memory in MiB.
 func getMemUsage() uint64 {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 	return m.Alloc / 1024 / 1024
 }
 
+// Each phase times all workers together. Dividing its elapsed time by
+// testOps gives wall time per operation across the whole group.
 const (
-	numMaps = 1024 * 1024 // map count, must be power of 2
-	testOps = 10_000_000  // test operation count
-	numCPU  = 8
+	numMaps      = 1024 * 1024 // map count, must be power of 2
+	numCPU       = 8
+	opsPerWorker = 10_000_000
+	testOps      = numCPU * opsPerWorker
 )
 
 func TestColdStart_cc_FlatMap(t *testing.T) {
@@ -39,11 +42,11 @@ func TestColdStart_cc_FlatMap(t *testing.T) {
 		maps[i] = cc.NewFlatMap[int, int]()
 	}
 
-	// force GC to ensure cold cache
+	// Collect setup garbage before starting the timer.
 	runtime.GC()
 	runtime.GC()
 
-	t.Logf("Starting formal test of %d Compute operations...", testOps)
+	t.Logf("Starting formal test of %d Store operations...", testOps)
 	var wg sync.WaitGroup
 	wg.Add(numCPU)
 
@@ -51,7 +54,7 @@ func TestColdStart_cc_FlatMap(t *testing.T) {
 
 	for range numCPU {
 		go func() {
-			for range testOps {
+			for range opsPerWorker {
 				mapIdx := runtime_cheaprand() & (numMaps - 1)
 				key := int(runtime_cheaprand())
 
@@ -67,19 +70,18 @@ func TestColdStart_cc_FlatMap(t *testing.T) {
 	avgNs := elapsed.Nanoseconds() / testOps
 	opsPerSec := float64(testOps) / elapsed.Seconds()
 
-	t.Logf("Compute operation results:")
+	t.Logf("Store operation results:")
 	t.Logf("  Total operations: %d", testOps)
 	t.Logf("  Total time: %v", elapsed)
-	t.Logf("  Average latency: %d ns/op", avgNs)
+	t.Logf("  Wall time per operation: %d ns/op", avgNs)
 	t.Logf("  Throughput: %.0f ops/sec", opsPerSec)
-	t.Logf("  Memory usage: %d MB", getMemUsage())
+	t.Logf("  Memory usage: %d MiB", getMemUsage())
 
 	t.Logf("Starting formal test of %d Load operations...", testOps)
 
 	// Load test
 	{
 		time.Sleep(2 * time.Second)
-		// force GC to ensure cold cache
 		runtime.GC()
 		runtime.GC()
 
@@ -89,7 +91,7 @@ func TestColdStart_cc_FlatMap(t *testing.T) {
 		start = time.Now()
 		for range numCPU {
 			go func() {
-				for i := 0; i < testOps; i++ {
+				for i := 0; i < opsPerWorker; i++ {
 					mapIdx := runtime_cheaprand() & (numMaps - 1)
 					key := int(runtime_cheaprand())
 					_, _ = maps[mapIdx].Load(key)
@@ -106,9 +108,9 @@ func TestColdStart_cc_FlatMap(t *testing.T) {
 		t.Logf("Load operation results:")
 		t.Logf("  Total operations: %d", testOps)
 		t.Logf("  Total time: %v", elapsed)
-		t.Logf("  Average latency: %d ns/op", avgNs)
+		t.Logf("  Wall time per operation: %d ns/op", avgNs)
 		t.Logf("  Throughput: %.0f ops/sec", opsPerSec)
-		t.Logf("  Memory usage: %d MB", getMemUsage())
+		t.Logf("  Memory usage: %d MiB", getMemUsage())
 	}
 }
 
@@ -121,11 +123,10 @@ func TestColdStart_cc_Map(t *testing.T) {
 		maps[i] = cc.NewMap[int, int]()
 	}
 
-	// force GC to ensure cold cache
 	runtime.GC()
 	runtime.GC()
 
-	t.Logf("Starting formal test of %d Compute operations...", testOps)
+	t.Logf("Starting formal test of %d Store operations...", testOps)
 	var wg sync.WaitGroup
 	wg.Add(numCPU)
 
@@ -133,7 +134,7 @@ func TestColdStart_cc_Map(t *testing.T) {
 
 	for range numCPU {
 		go func() {
-			for range testOps {
+			for range opsPerWorker {
 				mapIdx := runtime_cheaprand() & (numMaps - 1)
 				key := int(runtime_cheaprand())
 
@@ -149,19 +150,18 @@ func TestColdStart_cc_Map(t *testing.T) {
 	avgNs := elapsed.Nanoseconds() / testOps
 	opsPerSec := float64(testOps) / elapsed.Seconds()
 
-	t.Logf("Compute operation results:")
+	t.Logf("Store operation results:")
 	t.Logf("  Total operations: %d", testOps)
 	t.Logf("  Total time: %v", elapsed)
-	t.Logf("  Average latency: %d ns/op", avgNs)
+	t.Logf("  Wall time per operation: %d ns/op", avgNs)
 	t.Logf("  Throughput: %.0f ops/sec", opsPerSec)
-	t.Logf("  Memory usage: %d MB", getMemUsage())
+	t.Logf("  Memory usage: %d MiB", getMemUsage())
 
 	t.Logf("Starting formal test of %d Load operations...", testOps)
 
 	// Load test
 	{
 		time.Sleep(2 * time.Second)
-		// force GC to ensure cold cache
 		runtime.GC()
 		runtime.GC()
 
@@ -171,7 +171,7 @@ func TestColdStart_cc_Map(t *testing.T) {
 		start = time.Now()
 		for range numCPU {
 			go func() {
-				for i := 0; i < testOps; i++ {
+				for i := 0; i < opsPerWorker; i++ {
 					mapIdx := runtime_cheaprand() & (numMaps - 1)
 					key := int(runtime_cheaprand())
 					_, _ = maps[mapIdx].Load(key)
@@ -188,9 +188,9 @@ func TestColdStart_cc_Map(t *testing.T) {
 		t.Logf("Load operation results:")
 		t.Logf("  Total operations: %d", testOps)
 		t.Logf("  Total time: %v", elapsed)
-		t.Logf("  Average latency: %d ns/op", avgNs)
+		t.Logf("  Wall time per operation: %d ns/op", avgNs)
 		t.Logf("  Throughput: %.0f ops/sec", opsPerSec)
-		t.Logf("  Memory usage: %d MB", getMemUsage())
+		t.Logf("  Memory usage: %d MiB", getMemUsage())
 	}
 }
 
@@ -203,11 +203,10 @@ func TestColdStart_cc_FunnelMap(t *testing.T) {
 		maps[i] = cc.NewFunnelMap[int, int]()
 	}
 
-	// force GC to ensure cold cache
 	runtime.GC()
 	runtime.GC()
 
-	t.Logf("Starting formal test of %d Compute operations...", testOps)
+	t.Logf("Starting formal test of %d Store operations...", testOps)
 	var wg sync.WaitGroup
 	wg.Add(numCPU)
 
@@ -215,7 +214,7 @@ func TestColdStart_cc_FunnelMap(t *testing.T) {
 
 	for range numCPU {
 		go func() {
-			for range testOps {
+			for range opsPerWorker {
 				mapIdx := runtime_cheaprand() & (numMaps - 1)
 				key := int(runtime_cheaprand())
 
@@ -231,19 +230,18 @@ func TestColdStart_cc_FunnelMap(t *testing.T) {
 	avgNs := elapsed.Nanoseconds() / testOps
 	opsPerSec := float64(testOps) / elapsed.Seconds()
 
-	t.Logf("Compute operation results:")
+	t.Logf("Store operation results:")
 	t.Logf("  Total operations: %d", testOps)
 	t.Logf("  Total time: %v", elapsed)
-	t.Logf("  Average latency: %d ns/op", avgNs)
+	t.Logf("  Wall time per operation: %d ns/op", avgNs)
 	t.Logf("  Throughput: %.0f ops/sec", opsPerSec)
-	t.Logf("  Memory usage: %d MB", getMemUsage())
+	t.Logf("  Memory usage: %d MiB", getMemUsage())
 
 	t.Logf("Starting formal test of %d Load operations...", testOps)
 
 	// Load test
 	{
 		time.Sleep(2 * time.Second)
-		// force GC to ensure cold cache
 		runtime.GC()
 		runtime.GC()
 
@@ -253,7 +251,7 @@ func TestColdStart_cc_FunnelMap(t *testing.T) {
 		start = time.Now()
 		for range numCPU {
 			go func() {
-				for i := 0; i < testOps; i++ {
+				for i := 0; i < opsPerWorker; i++ {
 					mapIdx := runtime_cheaprand() & (numMaps - 1)
 					key := int(runtime_cheaprand())
 					_, _ = maps[mapIdx].Load(key)
@@ -270,9 +268,9 @@ func TestColdStart_cc_FunnelMap(t *testing.T) {
 		t.Logf("Load operation results:")
 		t.Logf("  Total operations: %d", testOps)
 		t.Logf("  Total time: %v", elapsed)
-		t.Logf("  Average latency: %d ns/op", avgNs)
+		t.Logf("  Wall time per operation: %d ns/op", avgNs)
 		t.Logf("  Throughput: %.0f ops/sec", opsPerSec)
-		t.Logf("  Memory usage: %d MB", getMemUsage())
+		t.Logf("  Memory usage: %d MiB", getMemUsage())
 	}
 }
 
@@ -285,11 +283,10 @@ func TestColdStart_RWLockShardedMap(t *testing.T) {
 		maps[i] = NewRWLockShardedMap[int, int](256)
 	}
 
-	// force GC to ensure cold cache
 	runtime.GC()
 	runtime.GC()
 
-	t.Logf("Starting formal test of %d Compute operations...", testOps)
+	t.Logf("Starting formal test of %d Store operations...", testOps)
 	var wg sync.WaitGroup
 	wg.Add(numCPU)
 
@@ -297,7 +294,7 @@ func TestColdStart_RWLockShardedMap(t *testing.T) {
 
 	for range numCPU {
 		go func() {
-			for range testOps {
+			for range opsPerWorker {
 				mapIdx := runtime_cheaprand() & (numMaps - 1)
 				key := int(runtime_cheaprand())
 
@@ -313,19 +310,18 @@ func TestColdStart_RWLockShardedMap(t *testing.T) {
 	avgNs := elapsed.Nanoseconds() / testOps
 	opsPerSec := float64(testOps) / elapsed.Seconds()
 
-	t.Logf("Compute operation results:")
+	t.Logf("Store operation results:")
 	t.Logf("  Total operations: %d", testOps)
 	t.Logf("  Total time: %v", elapsed)
-	t.Logf("  Average latency: %d ns/op", avgNs)
+	t.Logf("  Wall time per operation: %d ns/op", avgNs)
 	t.Logf("  Throughput: %.0f ops/sec", opsPerSec)
-	t.Logf("  Memory usage: %d MB", getMemUsage())
+	t.Logf("  Memory usage: %d MiB", getMemUsage())
 
 	t.Logf("Starting formal test of %d Load operations...", testOps)
 
 	// Load test
 	{
 		time.Sleep(2 * time.Second)
-		// force GC to ensure cold cache
 		runtime.GC()
 		runtime.GC()
 
@@ -335,7 +331,7 @@ func TestColdStart_RWLockShardedMap(t *testing.T) {
 		start = time.Now()
 		for range numCPU {
 			go func() {
-				for i := 0; i < testOps; i++ {
+				for i := 0; i < opsPerWorker; i++ {
 					mapIdx := runtime_cheaprand() & (numMaps - 1)
 					key := int(runtime_cheaprand())
 					_, _ = maps[mapIdx].Load(key)
@@ -352,9 +348,9 @@ func TestColdStart_RWLockShardedMap(t *testing.T) {
 		t.Logf("Load operation results:")
 		t.Logf("  Total operations: %d", testOps)
 		t.Logf("  Total time: %v", elapsed)
-		t.Logf("  Average latency: %d ns/op", avgNs)
+		t.Logf("  Wall time per operation: %d ns/op", avgNs)
 		t.Logf("  Throughput: %.0f ops/sec", opsPerSec)
-		t.Logf("  Memory usage: %d MB", getMemUsage())
+		t.Logf("  Memory usage: %d MiB", getMemUsage())
 	}
 }
 
@@ -367,11 +363,10 @@ func TestColdStart_xsync_Map(t *testing.T) {
 		maps[i] = xsync.NewMap[int, int]()
 	}
 
-	// force GC to ensure cold cache
 	runtime.GC()
 	runtime.GC()
 
-	t.Logf("Starting formal test of %d Compute operations...", testOps)
+	t.Logf("Starting formal test of %d Store operations...", testOps)
 	var wg sync.WaitGroup
 	wg.Add(numCPU)
 
@@ -379,7 +374,7 @@ func TestColdStart_xsync_Map(t *testing.T) {
 
 	for range numCPU {
 		go func() {
-			for range testOps {
+			for range opsPerWorker {
 				mapIdx := runtime_cheaprand() & (numMaps - 1)
 				key := int(runtime_cheaprand())
 
@@ -395,19 +390,18 @@ func TestColdStart_xsync_Map(t *testing.T) {
 	avgNs := elapsed.Nanoseconds() / testOps
 	opsPerSec := float64(testOps) / elapsed.Seconds()
 
-	t.Logf("Compute operation results:")
+	t.Logf("Store operation results:")
 	t.Logf("  Total operations: %d", testOps)
 	t.Logf("  Total time: %v", elapsed)
-	t.Logf("  Average latency: %d ns/op", avgNs)
+	t.Logf("  Wall time per operation: %d ns/op", avgNs)
 	t.Logf("  Throughput: %.0f ops/sec", opsPerSec)
-	t.Logf("  Memory usage: %d MB", getMemUsage())
+	t.Logf("  Memory usage: %d MiB", getMemUsage())
 
 	t.Logf("Starting formal test of %d Load operations...", testOps)
 
 	// Load test
 	{
 		time.Sleep(2 * time.Second)
-		// force GC to ensure cold cache
 		runtime.GC()
 		runtime.GC()
 
@@ -417,7 +411,7 @@ func TestColdStart_xsync_Map(t *testing.T) {
 		start = time.Now()
 		for range numCPU {
 			go func() {
-				for i := 0; i < testOps; i++ {
+				for i := 0; i < opsPerWorker; i++ {
 					mapIdx := runtime_cheaprand() & (numMaps - 1)
 					key := int(runtime_cheaprand())
 					_, _ = maps[mapIdx].Load(key)
@@ -434,9 +428,9 @@ func TestColdStart_xsync_Map(t *testing.T) {
 		t.Logf("Load operation results:")
 		t.Logf("  Total operations: %d", testOps)
 		t.Logf("  Total time: %v", elapsed)
-		t.Logf("  Average latency: %d ns/op", avgNs)
+		t.Logf("  Wall time per operation: %d ns/op", avgNs)
 		t.Logf("  Throughput: %.0f ops/sec", opsPerSec)
-		t.Logf("  Memory usage: %d MB", getMemUsage())
+		t.Logf("  Memory usage: %d MiB", getMemUsage())
 	}
 }
 
@@ -449,11 +443,10 @@ func TestColdStart_sync_Map(t *testing.T) {
 		maps[i] = &sync.Map{}
 	}
 
-	// force GC to ensure cold cache
 	runtime.GC()
 	runtime.GC()
 
-	t.Logf("Starting formal test of %d Compute operations...", testOps)
+	t.Logf("Starting formal test of %d Store operations...", testOps)
 	var wg sync.WaitGroup
 	wg.Add(numCPU)
 
@@ -461,7 +454,7 @@ func TestColdStart_sync_Map(t *testing.T) {
 
 	for range numCPU {
 		go func() {
-			for range testOps {
+			for range opsPerWorker {
 				mapIdx := runtime_cheaprand() & (numMaps - 1)
 				key := int(runtime_cheaprand())
 
@@ -477,19 +470,18 @@ func TestColdStart_sync_Map(t *testing.T) {
 	avgNs := elapsed.Nanoseconds() / testOps
 	opsPerSec := float64(testOps) / elapsed.Seconds()
 
-	t.Logf("Compute operation results:")
+	t.Logf("Store operation results:")
 	t.Logf("  Total operations: %d", testOps)
 	t.Logf("  Total time: %v", elapsed)
-	t.Logf("  Average latency: %d ns/op", avgNs)
+	t.Logf("  Wall time per operation: %d ns/op", avgNs)
 	t.Logf("  Throughput: %.0f ops/sec", opsPerSec)
-	t.Logf("  Memory usage: %d MB", getMemUsage())
+	t.Logf("  Memory usage: %d MiB", getMemUsage())
 
 	t.Logf("Starting formal test of %d Load operations...", testOps)
 
 	// Load test
 	{
 		time.Sleep(2 * time.Second)
-		// force GC to ensure cold cache
 		runtime.GC()
 		runtime.GC()
 
@@ -499,7 +491,7 @@ func TestColdStart_sync_Map(t *testing.T) {
 		start = time.Now()
 		for range numCPU {
 			go func() {
-				for range testOps {
+				for range opsPerWorker {
 					mapIdx := runtime_cheaprand() & (numMaps - 1)
 					key := int(runtime_cheaprand())
 					_, _ = maps[mapIdx].Load(key)
@@ -516,9 +508,9 @@ func TestColdStart_sync_Map(t *testing.T) {
 		t.Logf("Load operation results:")
 		t.Logf("  Total operations: %d", testOps)
 		t.Logf("  Total time: %v", elapsed)
-		t.Logf("  Average latency: %d ns/op", avgNs)
+		t.Logf("  Wall time per operation: %d ns/op", avgNs)
 		t.Logf("  Throughput: %.0f ops/sec", opsPerSec)
-		t.Logf("  Memory usage: %d MB", getMemUsage())
+		t.Logf("  Memory usage: %d MiB", getMemUsage())
 	}
 }
 
@@ -531,11 +523,10 @@ func TestColdStart_zhangyunhao116_skipmap(t *testing.T) {
 		maps[i] = skipmap.New[int, int]()
 	}
 
-	// force GC to ensure cold cache
 	runtime.GC()
 	runtime.GC()
 
-	t.Logf("Starting formal test of %d Compute operations...", testOps)
+	t.Logf("Starting formal test of %d Store operations...", testOps)
 	var wg sync.WaitGroup
 	wg.Add(numCPU)
 
@@ -543,7 +534,7 @@ func TestColdStart_zhangyunhao116_skipmap(t *testing.T) {
 
 	for range numCPU {
 		go func() {
-			for range testOps {
+			for range opsPerWorker {
 				mapIdx := runtime_cheaprand() & (numMaps - 1)
 				key := int(runtime_cheaprand())
 
@@ -559,19 +550,18 @@ func TestColdStart_zhangyunhao116_skipmap(t *testing.T) {
 	avgNs := elapsed.Nanoseconds() / testOps
 	opsPerSec := float64(testOps) / elapsed.Seconds()
 
-	t.Logf("Compute operation results:")
+	t.Logf("Store operation results:")
 	t.Logf("  Total operations: %d", testOps)
 	t.Logf("  Total time: %v", elapsed)
-	t.Logf("  Average latency: %d ns/op", avgNs)
+	t.Logf("  Wall time per operation: %d ns/op", avgNs)
 	t.Logf("  Throughput: %.0f ops/sec", opsPerSec)
-	t.Logf("  Memory usage: %d MB", getMemUsage())
+	t.Logf("  Memory usage: %d MiB", getMemUsage())
 
 	t.Logf("Starting formal test of %d Load operations...", testOps)
 
 	// Load test
 	{
 		time.Sleep(2 * time.Second)
-		// force GC to ensure cold cache
 		runtime.GC()
 		runtime.GC()
 
@@ -581,7 +571,7 @@ func TestColdStart_zhangyunhao116_skipmap(t *testing.T) {
 		start = time.Now()
 		for range numCPU {
 			go func() {
-				for i := 0; i < testOps; i++ {
+				for i := 0; i < opsPerWorker; i++ {
 					mapIdx := runtime_cheaprand() & (numMaps - 1)
 					key := int(runtime_cheaprand())
 					_, _ = maps[mapIdx].Load(key)
@@ -598,9 +588,9 @@ func TestColdStart_zhangyunhao116_skipmap(t *testing.T) {
 		t.Logf("Load operation results:")
 		t.Logf("  Total operations: %d", testOps)
 		t.Logf("  Total time: %v", elapsed)
-		t.Logf("  Average latency: %d ns/op", avgNs)
+		t.Logf("  Wall time per operation: %d ns/op", avgNs)
 		t.Logf("  Throughput: %.0f ops/sec", opsPerSec)
-		t.Logf("  Memory usage: %d MB", getMemUsage())
+		t.Logf("  Memory usage: %d MiB", getMemUsage())
 	}
 }
 
@@ -613,11 +603,10 @@ func TestColdStart_alphadose(t *testing.T) {
 		maps[i] = haxmap.New[int, int]()
 	}
 
-	// force GC to ensure cold cache
 	runtime.GC()
 	runtime.GC()
 
-	t.Logf("Starting formal test of %d Compute operations...", testOps)
+	t.Logf("Starting formal test of %d Set operations...", testOps)
 	var wg sync.WaitGroup
 	wg.Add(numCPU)
 
@@ -625,7 +614,7 @@ func TestColdStart_alphadose(t *testing.T) {
 
 	for range numCPU {
 		go func() {
-			for range testOps {
+			for range opsPerWorker {
 				mapIdx := runtime_cheaprand() & (numMaps - 1)
 				key := int(runtime_cheaprand())
 
@@ -641,19 +630,18 @@ func TestColdStart_alphadose(t *testing.T) {
 	avgNs := elapsed.Nanoseconds() / testOps
 	opsPerSec := float64(testOps) / elapsed.Seconds()
 
-	t.Logf("Compute operation results:")
+	t.Logf("Set operation results:")
 	t.Logf("  Total operations: %d", testOps)
 	t.Logf("  Total time: %v", elapsed)
-	t.Logf("  Average latency: %d ns/op", avgNs)
+	t.Logf("  Wall time per operation: %d ns/op", avgNs)
 	t.Logf("  Throughput: %.0f ops/sec", opsPerSec)
-	t.Logf("  Memory usage: %d MB", getMemUsage())
+	t.Logf("  Memory usage: %d MiB", getMemUsage())
 
 	t.Logf("Starting formal test of %d Load operations...", testOps)
 
 	// Load test
 	{
 		time.Sleep(2 * time.Second)
-		// force GC to ensure cold cache
 		runtime.GC()
 		runtime.GC()
 
@@ -663,7 +651,7 @@ func TestColdStart_alphadose(t *testing.T) {
 		start = time.Now()
 		for range numCPU {
 			go func() {
-				for i := 0; i < testOps; i++ {
+				for i := 0; i < opsPerWorker; i++ {
 					mapIdx := runtime_cheaprand() & (numMaps - 1)
 					key := int(runtime_cheaprand())
 					_, _ = maps[mapIdx].Get(key)
@@ -680,8 +668,8 @@ func TestColdStart_alphadose(t *testing.T) {
 		t.Logf("Load operation results:")
 		t.Logf("  Total operations: %d", testOps)
 		t.Logf("  Total time: %v", elapsed)
-		t.Logf("  Average latency: %d ns/op", avgNs)
+		t.Logf("  Wall time per operation: %d ns/op", avgNs)
 		t.Logf("  Throughput: %.0f ops/sec", opsPerSec)
-		t.Logf("  Memory usage: %d MB", getMemUsage())
+		t.Logf("  Memory usage: %d MiB", getMemUsage())
 	}
 }

@@ -20,6 +20,8 @@ var benchmarkSizes = []int{100, 1_000, 100_000, 1_000_000}
 // so we cap its benchmarks at 1,000 entries.
 var benchmarkSizesCornelk = []int{100, 1_000}
 
+// Stores use a fixed value per key for both key types. Repeated stores can
+// take the same-value fast path until a delete makes the next store an insert.
 var benchmarkCases = []struct {
 	name           string
 	readPercentage int
