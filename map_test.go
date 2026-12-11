@@ -122,6 +122,10 @@ func (m *Map[K, V]) stats() *mapStats {
 				break
 			}
 			b = (*bucket)(loadPtr(&b.next))
+			// A writer may have released the tail since we read the next bit.
+			if mapPruneOverflowBuckets && b == &mapChainEnd {
+				break
+			}
 		}
 
 		if entries < stats.MinEntries {
@@ -7575,9 +7579,412 @@ func TestConcurrentCacheMap(t *testing.T) {
 	wg.Wait()
 }
 
+// Distinct tags, one root. Insertion order fixes the overflow boundaries.
+func newMapOverflowChain(n int) *Map[int, int] {
+	m := NewMap[int, int](WithKeyHasher(func(k int, _ uintptr) uintptr {
+		return uintptr(k) & ((1 << h2Bits) - 1)
+	}))
+	for k := range n {
+		m.Store(k, k)
+	}
+	return m
+}
+
+func checkMapOverflowCount(t *testing.T, s *mapStats, pruned, kept uintptr) {
+	t.Helper()
+	want := kept
+	if mapPruneOverflowBuckets {
+		want = pruned
+	}
+	if got := s.TotalBuckets - s.RootBuckets; got != want {
+		t.Fatalf("overflow buckets = %d, want %d", got, want)
+	}
+}
+
+func checkMapDeletedTail(t *testing.T, root *bucket, tail unsafe.Pointer) {
+	t.Helper()
+	if mapPruneOverflowBuckets {
+		if root.meta&opNextMask != 0 || root.next != unsafe.Pointer(&mapChainEnd) {
+			t.Fatal("empty tail was not unlinked")
+		}
+	} else if root.meta&opNextMask == 0 || root.next != tail {
+		t.Fatal("empty tail was not kept for reuse")
+	}
+}
+
+func TestMapOverflowRangeKeepsSuccessor(t *testing.T) {
+	slots := int(entriesPerBucket)
+	last := 3 * slots
+	m := newMapOverflowChain(last + 1)
+	seen := make(map[int]int)
+	m.Range(func(k, v int) bool {
+		seen[k]++
+		if k == slots {
+			// Range is already inside the first of two retiring buckets.
+			for i := slots; i < last; i++ {
+				if !m.CompareAndDelete(i, i) {
+					t.Fatalf("failed to delete %d", i)
+				}
+			}
+		}
+		return true
+	})
+	for k := range slots {
+		if seen[k] != 1 {
+			t.Fatalf("stable root key %d visited %d times", k, seen[k])
+		}
+	}
+	if seen[last] != 1 || m.Size() != slots+1 {
+		t.Fatalf("successor visited %d times, size %d", seen[last], m.Size())
+	}
+	checkMapOverflowCount(t, m.stats(), 1, 3)
+}
+
+func TestMapOverflowReuseAndReleaseTail(t *testing.T) {
+	slots := int(entriesPerBucket)
+	m := newMapOverflowChain(slots + 1)
+	root := (*mapTable)(m.table).buckets.At(0)
+	tail := root.next
+	if tail == nil {
+		t.Fatal("expected an overflow bucket")
+	}
+	for range 3 {
+		if v, ok := m.LoadAndDelete(slots); !ok || v != slots {
+			t.Fatalf("LoadAndDelete returned (%d, %t)", v, ok)
+		}
+		if _, loaded := m.LoadOrStore(slots, slots); loaded || root.next != tail {
+			t.Fatal("full predecessor did not reuse its empty tail")
+		}
+	}
+	seen := make(map[int]int)
+	m.Range(func(k, v int) bool {
+		seen[k]++
+		if k == 0 {
+			// Range has sampled the old next bit. Release the tail before
+			// it reads the link at the end of the root bucket.
+			m.Delete(slots)
+			m.Delete(0)
+		}
+		return true
+	})
+	for k := 1; k < slots; k++ {
+		if seen[k] != 1 {
+			t.Fatalf("stable root key %d visited %d times", k, seen[k])
+		}
+	}
+	if seen[slots] != 0 {
+		t.Fatal("Range visited the deleted tail key")
+	}
+	checkMapDeletedTail(t, root, tail)
+	s := m.stats()
+	checkMapOverflowCount(t, s, 0, 1)
+	if s.Size != entriesPerBucket-1 {
+		t.Fatalf("unexpected post-delete size: %s", s)
+	}
+	m.Store(0, 0)
+	m.Store(slots, slots)
+	if v, ok := m.Load(slots); !ok || v != slots {
+		t.Fatal("failed to append after releasing the old tail")
+	}
+}
+
+func TestMapOverflowDeleteBeforeLiveSuccessor(t *testing.T) {
+	slots := int(entriesPerBucket)
+	last := 2 * slots
+	m := newMapOverflowChain(last + 1)
+
+	// Delete twice from the root, then twice from the first overflow bucket.
+	// Each has a live successor both before and after its first slot opens.
+	m.Delete(0)
+	m.Delete(1)
+	m.ComputeRange(func(e *MapEntry[int, int]) bool {
+		if k := e.Key(); k == slots || k == slots+1 {
+			e.Delete()
+		}
+		return true
+	})
+	if v, ok := m.Load(last); !ok || v != last {
+		t.Fatalf("lost live successor key %d: got (%d, %t)", last, v, ok)
+	}
+	if got, want := m.Size(), (last+1)-4; got != want {
+		t.Fatalf("size = %d, want %d", got, want)
+	}
+}
+
+func TestMapOverflowComputeRange(t *testing.T) {
+	slots := int(entriesPerBucket)
+	last := 3 * slots
+	for _, rebuild := range []bool{false, true} {
+		t.Run("rebuild="+strconv.FormatBool(rebuild), func(t *testing.T) {
+			m := newMapOverflowChain(last + 1)
+			m.Delete(0)
+			visited := make([]int, last+1)
+			visit := func(e *MapEntry[int, int]) bool {
+				k := e.Key()
+				visited[k]++
+				if k >= slots {
+					e.Delete()
+				}
+				return k != last
+			}
+			if rebuild {
+				m.Rebuild(func(r *MapRebuild[int, int]) { r.ComputeRange(visit) })
+			} else {
+				m.ComputeRange(visit)
+			}
+			for k := 1; k <= last; k++ {
+				if visited[k] != 1 {
+					t.Fatalf("key %d visited %d times", k, visited[k])
+				}
+			}
+			checkMapOverflowCount(t, m.stats(), 0, 3)
+			if got := m.Size(); got != slots-1 {
+				t.Fatalf("size after early stop = %d, want %d", got, slots-1)
+			}
+		})
+	}
+}
+
+func TestMapOverflowResizeAfterDelete(t *testing.T) {
+	slots := int(entriesPerBucket)
+	m := NewMap[string, int](WithKeyHasher(func(k string, _ uintptr) uintptr {
+		return uintptr(k[0]) & ((1 << h2Bits) - 1)
+	}))
+	for i := range 3 * slots {
+		m.Store(strconv.Itoa(i), i)
+	}
+	m.ComputeRange(func(e *MapEntry[string, int]) bool {
+		if i := e.Value(); i == 0 || i >= slots && i < 2*slots {
+			e.Delete()
+		}
+		return true
+	})
+	roots := m.stats().RootBuckets
+	m.Grow(1024)
+	if m.stats().RootBuckets <= roots {
+		t.Fatal("expected the table to grow")
+	}
+	m.Shrink()
+	if s := m.stats(); s.RootBuckets != roots || s.Size != uintptr(2*slots-1) {
+		t.Fatalf("unexpected table after shrink: %s", s)
+	}
+	for i := range 3 * slots {
+		want := i > 0 && (i < slots || i >= 2*slots)
+		if v, ok := m.Load(strconv.Itoa(i)); ok != want || ok && v != i {
+			t.Fatalf("key %d after resize: (%d, %t), want present=%t", i, v, ok, want)
+		}
+	}
+}
+
+func TestMapOverflowStatsSkipReleasedTail(t *testing.T) {
+	slots := int(entriesPerBucket)
+	m := newMapOverflowChain(slots + 1)
+	m.Delete(slots - 1)
+	m.Delete(slots)
+	root := (*mapTable)(m.table).buckets.At(0)
+	// Recreate the old next bit a stats reader sampled before the unlink.
+	// Its subsequent pointer load sees the terminal link already in place.
+	root.meta |= opNextMask
+	checkMapOverflowCount(t, m.stats(), 0, 1)
+}
+
+func TestMapOverflowConcurrentTailRelease(t *testing.T) {
+	slots := int(entriesPerBucket)
+	m := newMapOverflowChain(slots + 1)
+	root := (*mapTable)(m.table).buckets.At(0)
+
+	// Key 0 stays present and slots+1 stays absent while the writer
+	// repeatedly removes the tail and appends a new one.
+	started, stop, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		close(started)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if v, ok := m.Load(0); !ok || v != 0 {
+				t.Errorf("stable key read as (%d, %t)", v, ok)
+				return
+			}
+			if _, ok := m.Load(slots + 1); ok {
+				t.Error("absent key found")
+				return
+			}
+			m.stats()
+		}
+	}()
+	<-started
+	defer func() {
+		close(stop)
+		<-done
+	}()
+
+	for i := range 300 {
+		tail := root.next
+		remove := func() {
+			if i%2 == 0 {
+				m.Delete(slots - 1) // Make room, then prune the empty tail.
+				m.Delete(slots)
+			} else {
+				m.Delete(slots) // Keep the spare, then give its predecessor room.
+				m.Delete(slots - 1)
+			}
+		}
+		if i < 2 {
+			// Force Range to sample the old next bit for both delete orders.
+			// Its next pointer load happens after the other goroutine unlinks.
+			m.Range(func(k, _ int) bool {
+				switch k {
+				case 0:
+					removed := make(chan struct{})
+					go func() {
+						remove()
+						close(removed)
+					}()
+					<-removed
+				case slots:
+					t.Fatal("Range visited the removed tail key")
+				}
+				return true
+			})
+		} else {
+			remove()
+		}
+		checkMapDeletedTail(t, root, tail)
+		if got := m.Size(); got != slots-1 {
+			t.Fatalf("iteration %d size after deletes = %d, want %d", i, got, slots-1)
+		}
+		m.Store(slots-1, slots-1)
+		m.Store(slots, slots)
+		if v, ok := m.Load(slots); !ok || v != slots {
+			t.Fatalf("iteration %d reattached tail read as (%d, %t)", i, v, ok)
+		}
+	}
+}
+
+func TestMapOverflowConcurrentReaders(t *testing.T) {
+	slots := int(entriesPerBucket)
+	stable := 2 * slots
+	m := newMapOverflowChain(stable + 1)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 300 {
+				if v, ok := m.Load(stable); !ok || v != stable {
+					t.Errorf("stable key read as (%d, %t)", v, ok)
+					return
+				}
+				found := 0
+				m.Range(func(k, _ int) bool {
+					if k == stable {
+						found++
+					}
+					return true
+				})
+				if found != 1 {
+					t.Errorf("stable key visited %d times", found)
+					return
+				}
+				m.stats()
+			}
+		}()
+	}
+	close(start)
+	for range 300 {
+		for k := slots; k < stable; k++ {
+			m.Delete(k)
+		}
+		for k := slots; k < stable; k++ {
+			m.Store(k, k)
+		}
+	}
+	wg.Wait()
+	if m.Size() != stable+1 {
+		t.Fatalf("size = %d, want %d", m.Size(), stable+1)
+	}
+}
+
 // ============================================================================
 // Benchmark
 // ============================================================================
+
+// Mix the keys before Store so Map's integer bucket routing sees churn.
+// Consecutive integers pack neatly into root buckets and rarely overflow.
+func BenchmarkMapOverflowChurn(b *testing.B) {
+	const n = 1 << 14
+	key := func(i int) int { return int(murmur3Finalizer(i, 0)) }
+	m := NewMap[int, int](WithCapacity(n))
+	for i := range n {
+		m.Store(key(i), i)
+	}
+	for i := range 20 * n {
+		m.Delete(key(i))
+		m.Store(key(n+i), n+i)
+	}
+	s := m.stats()
+	for _, hit := range []bool{true, false} {
+		name, offset := "miss", 21*n
+		if hit {
+			name, offset = "hit", 20*n
+		}
+		keys := make([]int, n)
+		for i := range keys {
+			keys[i] = key(offset + i)
+		}
+		b.Run(name, func(b *testing.B) {
+			b.ReportMetric(float64(s.TotalBuckets)*float64(unsafe.Sizeof(bucket{})), "bucket-bytes")
+			b.RunParallel(func(pb *testing.PB) {
+				i := 0
+				for pb.Next() {
+					m.Load(keys[i&(n-1)])
+					i++
+				}
+			})
+		})
+	}
+}
+
+func BenchmarkMapOverflowRotate(b *testing.B) {
+	const n = 1 << 14
+	for _, tc := range []struct {
+		name string
+		key  func(int) int
+	}{
+		{"sequential", func(i int) int { return i }},
+		{"distributed", func(i int) int { return int(murmur3Finalizer(i, 0)) }},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			m := NewMap[int, int](WithCapacity(n))
+			for i := range n {
+				m.Store(tc.key(i), i)
+			}
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				m.Delete(tc.key(i))
+				m.Store(tc.key(n+i), n+i)
+				i++
+			}
+		})
+	}
+}
+
+func BenchmarkMapOverflowTailChurn(b *testing.B) {
+	k := int(entriesPerBucket)
+	m := newMapOverflowChain(k + 1)
+	b.ReportAllocs()
+	for b.Loop() {
+		m.Delete(k)
+		m.Store(k, k)
+	}
+}
 
 func BenchmarkMapLoadSmall(b *testing.B) {
 	benchmarkMapLoad(b, testDataSmall[:])

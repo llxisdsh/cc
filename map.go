@@ -8,6 +8,10 @@ import (
 	"unsafe"
 )
 
+// mapPruneOverflowBuckets unlinks empty overflow buckets, keeping a reusable
+// tail behind a full bucket. Set to false to retain the chain on delete.
+const mapPruneOverflowBuckets = true
+
 // Map is a high-performance concurrent map implementation that is fully
 // compatible with sync.Map API and significantly outperforms sync.Map in
 // most scenarios.
@@ -69,6 +73,39 @@ type bucket struct {
 	meta    uint64
 	entries [entriesPerBucket]unsafe.Pointer // [*entryNoHash or *entryWithHash]
 	next    unsafe.Pointer                   // [*bucket]
+}
+
+// A reader may have sampled the old next bit before a tail was removed.
+// This shared, immutable bucket lets it finish the walk safely.
+var mapChainEnd bucket
+
+// pruneEmpty runs under the root lock. Leave the removed bucket's next
+// link intact so readers already inside it can reach the rest of the chain.
+func (b *bucket) pruneEmpty(prev *bucket, meta uint64) {
+	if meta&opNextMask != 0 {
+		storePtr(&prev.next, b.next)
+		return
+	}
+	prevMeta := loadUint64Fast(&prev.meta)
+	if prevMeta&metaMask == metaMask {
+		// Keep one reusable tail while its predecessor is full. This saves
+		// an allocation when a key toggles at the end of a full chain.
+		return
+	}
+	storePtr(&prev.next, unsafe.Pointer(&mapChainEnd))
+	storeUint64(&prev.meta, prevMeta&^opNextMask)
+}
+
+// Deleting a slot makes an empty tail unnecessary. Test the link bit first
+// so unchained buckets skip the fullness check. Only a full bucket can
+// retain an empty tail, so a non-full bucket need not read its successor.
+func (b *bucket) trimSpare(meta uint64) uint64 {
+	if mapPruneOverflowBuckets && meta&opNextMask != 0 && (^meta)&metaMask == 0 &&
+		loadUint64Fast(&(*bucket)(b.next).meta) == metaEmpty {
+		storePtr(&b.next, unsafe.Pointer(&mapChainEnd))
+		return meta &^ opNextMask
+	}
+	return meta
 }
 
 // NewMap creates a new Map instance. Direct initialization is also
@@ -683,6 +720,7 @@ slowPath:
 		emptyM uint64
 		emptyB *bucket
 		emptyI uintptr
+		prev   *bucket
 	)
 	it := MapEntry[K, V]{entry: entryNoHash[K, V]{key: *key}}
 	lastB := root
@@ -715,7 +753,7 @@ findLoop:
 		if meta&opNextMask == 0 {
 			break
 		}
-		lastB = (*bucket)(lastB.next)
+		prev, lastB = lastB, (*bucket)(lastB.next)
 	}
 
 	// --- Compute Logic ---
@@ -809,12 +847,15 @@ findLoop:
 
 		// Delete
 		storePtr(lastB.At(j), nil)
-		newMeta := setByte(meta, h2Empty, j)
+		newMeta := setByte(lastB.trimSpare(meta), h2Empty, j)
 		table.size.Add(0, ^uintptr(0))
 		if lastB == root {
 			root.UnlockWithMeta(newMeta)
 		} else {
 			storeUint64(&lastB.meta, newMeta)
+			if mapPruneOverflowBuckets && newMeta&metaMask == 0 {
+				lastB.pruneEmpty(prev, newMeta)
+			}
 			root.Unlock()
 		}
 
@@ -1000,8 +1041,10 @@ restart:
 			}
 		}
 
+		var prev *bucket
 		b := root
 		for {
+			nextPrev := b
 			meta := loadUint64Fast(&b.meta)
 			for marked := meta & metaMask; marked != 0; marked &= marked - 1 {
 				j := firstMarkedByteIndex(marked)
@@ -1030,8 +1073,13 @@ restart:
 					storePtr(b.At(j), newEntry)
 				case deleteOp:
 					storePtr(b.At(j), nil)
-					meta = setByte(meta, h2Empty, j)
+					meta = setByte(b.trimSpare(meta), h2Empty, j)
 					storeUint64(&b.meta, meta)
+					if mapPruneOverflowBuckets && prev != nil && meta&metaMask == 0 {
+						b.pruneEmpty(prev, meta)
+						// A removed middle bucket cannot be the next predecessor.
+						nextPrev = prev
+					}
 					// The next callback may call Size.
 					table.size.Add(0, ^uintptr(0))
 				default:
@@ -1046,7 +1094,7 @@ restart:
 			if meta&opNextMask == 0 {
 				break
 			}
-			b = (*bucket)(b.next)
+			prev, b = nextPrev, (*bucket)(b.next)
 		}
 		root.Unlock()
 	}
