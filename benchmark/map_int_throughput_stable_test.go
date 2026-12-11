@@ -43,22 +43,23 @@ func TestIntThroughputStable(t *testing.T) {
 		stableCSMapFactory[int]("concurrent-swiss-map"),
 		stableDLHTFactory[int]("dlht.Map"),
 		stableLoadOrStoreFactory("cc.Map", func(capHint int) *cc.Map[int, int] {
-			return cc.NewMap[int, int](cc.WithCapacity(capHint))
+			// Compare with xsync's default automatic shrinking on delete.
+			return cc.NewMap[int, int](cc.WithCapacity(capHint), cc.WithAutoShrink())
 		}),
 		stableLoadOrStoreFactory("cc.FlatMap", func(capHint int) *cc.FlatMap[int, int] {
-			return cc.NewFlatMap[int, int](cc.WithCapacity(capHint))
+			return cc.NewFlatMap[int, int](cc.WithCapacity(capHint), cc.WithAutoShrink())
 		}),
 		stableLoadOrStoreFactory("cc.FunnelMap", func(capHint int) *cc.FunnelMap[int, int] {
-			return cc.NewFunnelMap[int, int](cc.WithCapacity(capHint))
+			return cc.NewFunnelMap[int, int](cc.WithCapacity(capHint), cc.WithAutoShrink())
 		}),
 		stableLoadOrStoreFactory("cc.SkipMap", func(capHint int) *cc.SkipMap[int, int] {
 			return cc.NewSkipMap[int, int]()
 		}),
 		stableLoadOrStoreFactory("cc.OFHTMap", func(capHint int) *cc.OFHTMap[int, int] {
-			return cc.NewOFHTMap[int, int](cc.WithCapacity(capHint))
+			return cc.NewOFHTMap[int, int](cc.WithCapacity(capHint), cc.WithAutoShrink())
 		}),
 		stableLoadOrStoreFactory("cc.DWHTMap", func(capHint int) *cc.DWHTMap[int, int] {
-			return cc.NewDWHTMap[int, int](cc.WithCapacity(capHint))
+			return cc.NewDWHTMap[int, int](cc.WithCapacity(capHint), cc.WithAutoShrink())
 		}),
 		// // Requires goexperiment.simd
 		// stableLoadOrStoreFactory("cc.V28Map", func(capHint int) *cc.V28Map[int, int] {
@@ -84,6 +85,7 @@ func TestIntThroughputStable(t *testing.T) {
 		allocatedMiB float64
 		allocatedBPE float64
 		memoryN      int64
+		mapHeap      string
 		insertMin    float64
 		insertMax    float64
 		loadMin      float64
@@ -104,6 +106,7 @@ func TestIntThroughputStable(t *testing.T) {
 				loadTotal   stableThroughputTotal
 				delTotal    stableThroughputTotal
 				memory      stableMemoryTotal
+				mapHeap     string
 			}
 			modeSummary := make(map[string]*mapSummary, len(factories))
 			for _, f := range factories {
@@ -133,7 +136,7 @@ func TestIntThroughputStable(t *testing.T) {
 								capHint = total
 							}
 
-							for range rounds {
+							for round := range rounds {
 								runtime.GC()
 								var memBefore runtime.MemStats
 								runtime.ReadMemStats(&memBefore)
@@ -154,7 +157,7 @@ func TestIntThroughputStable(t *testing.T) {
 								runtime.GC()
 								var memAfterGC runtime.MemStats
 								runtime.ReadMemStats(&memAfterGC)
-								retainedBytes := allocDeltaBytes(memBefore.Alloc, memAfterGC.Alloc)
+								retainedBytes := allocDeltaBytes(memBefore.HeapAlloc, memAfterGC.HeapAlloc)
 
 								loadDur := runParallel(total, workers, func(start, end int) {
 									for i := start; i < end; i++ {
@@ -172,6 +175,9 @@ func TestIntThroughputStable(t *testing.T) {
 								})
 								if got := m.Size(); got != 0 {
 									t.Fatalf("delete size mismatch: want=0 got=%d", got)
+								}
+								if round == rounds-1 {
+									sum.mapHeap = stableMapHeap(m, keys, memBefore.HeapAlloc, retainedBytes)
 								}
 
 								insertTP = append(insertTP, throughputMops(total, insertDur, minMeasure))
@@ -205,6 +211,7 @@ func TestIntThroughputStable(t *testing.T) {
 									"allocated total: %.2f MiB (%.1f B/entry, n=%d)",
 									memory.allocatedMiB(), memory.allocatedBPE(), memory.entries,
 								)
+								t.Log(sum.mapHeap)
 							}
 
 							sum.insert = append(sum.insert, median(insertTP))
@@ -231,6 +238,7 @@ func TestIntThroughputStable(t *testing.T) {
 					allocatedMiB: s.memory.allocatedMiB(),
 					allocatedBPE: s.memory.allocatedBPE(),
 					memoryN:      s.memory.entries,
+					mapHeap:      s.mapHeap,
 					insertMin:    slices.Min(s.insert),
 					insertMax:    slices.Max(s.insert),
 					loadMin:      slices.Min(s.load),
@@ -260,13 +268,16 @@ func TestIntThroughputStable(t *testing.T) {
 		fmt.Printf("\n===== mode %s final summary (total-based, sorted by insert throughput) =====\n\n", mode.name)
 		for _, r := range rows {
 			fmt.Printf(
-				"%s(total n=%d) \n throughput(mops): insert=%.2f [%.2f..%.2f], load=%.2f [%.2f..%.2f], delete=%.2f [%.2f..%.2f] \n memory: retained=%.2f MiB (%.1f B/entry), allocated=%.2f MiB (%.1f B/entry)\n",
+				"%s(total n=%d)\n"+
+					" throughput(mops): insert=%.2f [%.2f..%.2f], load=%.2f [%.2f..%.2f], delete=%.2f [%.2f..%.2f]\n"+
+					" memory totals: retained=%.2f MiB (%.1f B/entry), allocated=%.2f MiB (%.1f B/entry)\n %s\n",
 				r.name, r.memoryN,
 				r.insertMops, r.insertMin, r.insertMax,
 				r.loadMops, r.loadMin, r.loadMax,
 				r.delMops, r.delMin, r.delMax,
 				r.retainedMiB, r.retainedBPE,
 				r.allocatedMiB, r.allocatedBPE,
+				r.mapHeap,
 			)
 		}
 	}

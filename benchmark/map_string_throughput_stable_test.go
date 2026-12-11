@@ -46,22 +46,23 @@ func TestStringThroughputStable(t *testing.T) {
 		stableCSMapFactory[string]("concurrent-swiss-map"),
 		stableDLHTFactory[string]("dlht.Map"),
 		stableLoadOrStoreFactory("cc.Map", func(capHint int) *cc.Map[string, int] {
-			return cc.NewMap[string, int](cc.WithCapacity(capHint))
+			// Compare with xsync's default automatic shrinking on delete.
+			return cc.NewMap[string, int](cc.WithCapacity(capHint), cc.WithAutoShrink())
 		}),
 		stableLoadOrStoreFactory("cc.FlatMap", func(capHint int) *cc.FlatMap[string, int] {
-			return cc.NewFlatMap[string, int](cc.WithCapacity(capHint))
+			return cc.NewFlatMap[string, int](cc.WithCapacity(capHint), cc.WithAutoShrink())
 		}),
 		stableLoadOrStoreFactory("cc.FunnelMap", func(capHint int) *cc.FunnelMap[string, int] {
-			return cc.NewFunnelMap[string, int](cc.WithCapacity(capHint))
+			return cc.NewFunnelMap[string, int](cc.WithCapacity(capHint), cc.WithAutoShrink())
 		}),
 		stableLoadOrStoreFactory("cc.SkipMap", func(capHint int) *cc.SkipMap[string, int] {
 			return cc.NewSkipMap[string, int]()
 		}),
 		stableLoadOrStoreFactory("cc.OFHTMap", func(capHint int) *cc.OFHTMap[string, int] {
-			return cc.NewOFHTMap[string, int](cc.WithCapacity(capHint))
+			return cc.NewOFHTMap[string, int](cc.WithCapacity(capHint), cc.WithAutoShrink())
 		}),
 		stableLoadOrStoreFactory("cc.DWHTMap", func(capHint int) *cc.DWHTMap[string, int] {
-			return cc.NewDWHTMap[string, int](cc.WithCapacity(capHint))
+			return cc.NewDWHTMap[string, int](cc.WithCapacity(capHint), cc.WithAutoShrink())
 		}),
 		// // Requires goexperiment.simd
 		// stableLoadOrStoreFactory("cc.V28Map", func(capHint int) *cc.V28Map[string, int] {
@@ -87,6 +88,7 @@ func TestStringThroughputStable(t *testing.T) {
 		allocatedMiB float64
 		allocatedBPE float64
 		memoryN      int64
+		mapHeap      string
 		insertMin    float64
 		insertMax    float64
 		loadMin      float64
@@ -107,6 +109,7 @@ func TestStringThroughputStable(t *testing.T) {
 				loadTotal   stableThroughputTotal
 				delTotal    stableThroughputTotal
 				memory      stableMemoryTotal
+				mapHeap     string
 			}
 			modeSummary := make(map[string]*mapSummary, len(factories))
 			for _, f := range factories {
@@ -136,7 +139,7 @@ func TestStringThroughputStable(t *testing.T) {
 								capHint = total
 							}
 
-							for range rounds {
+							for round := range rounds {
 								runtime.GC()
 								var memBefore runtime.MemStats
 								runtime.ReadMemStats(&memBefore)
@@ -157,7 +160,7 @@ func TestStringThroughputStable(t *testing.T) {
 								runtime.GC()
 								var memAfterGC runtime.MemStats
 								runtime.ReadMemStats(&memAfterGC)
-								retainedBytes := allocDeltaBytes(memBefore.Alloc, memAfterGC.Alloc)
+								retainedBytes := allocDeltaBytes(memBefore.HeapAlloc, memAfterGC.HeapAlloc)
 
 								loadDur := runParallel(total, workers, func(start, end int) {
 									for i := start; i < end; i++ {
@@ -175,6 +178,9 @@ func TestStringThroughputStable(t *testing.T) {
 								})
 								if got := m.Size(); got != 0 {
 									t.Fatalf("delete size mismatch: want=0 got=%d", got)
+								}
+								if round == rounds-1 {
+									sum.mapHeap = stableMapHeap(m, keys, memBefore.HeapAlloc, retainedBytes)
 								}
 
 								insertTP = append(insertTP, throughputMops(total, insertDur, minMeasure))
@@ -208,6 +214,7 @@ func TestStringThroughputStable(t *testing.T) {
 									"allocated total: %.2f MiB (%.1f B/entry, n=%d)",
 									memory.allocatedMiB(), memory.allocatedBPE(), memory.entries,
 								)
+								t.Log(sum.mapHeap)
 							}
 
 							sum.insert = append(sum.insert, median(insertTP))
@@ -234,6 +241,7 @@ func TestStringThroughputStable(t *testing.T) {
 					allocatedMiB: s.memory.allocatedMiB(),
 					allocatedBPE: s.memory.allocatedBPE(),
 					memoryN:      s.memory.entries,
+					mapHeap:      s.mapHeap,
 					insertMin:    slices.Min(s.insert),
 					insertMax:    slices.Max(s.insert),
 					loadMin:      slices.Min(s.load),
@@ -263,13 +271,16 @@ func TestStringThroughputStable(t *testing.T) {
 		fmt.Printf("\n===== mode %s final summary (total-based, sorted by insert throughput) =====\n\n", mode.name)
 		for _, r := range rows {
 			fmt.Printf(
-				"%s(total n=%d) \n throughput(mops): insert=%.2f [%.2f..%.2f], load=%.2f [%.2f..%.2f], delete=%.2f [%.2f..%.2f] \n memory: retained=%.2f MiB (%.1f B/entry), allocated=%.2f MiB (%.1f B/entry)\n",
+				"%s(total n=%d)\n"+
+					" throughput(mops): insert=%.2f [%.2f..%.2f], load=%.2f [%.2f..%.2f], delete=%.2f [%.2f..%.2f]\n"+
+					" memory totals: retained=%.2f MiB (%.1f B/entry), allocated=%.2f MiB (%.1f B/entry)\n %s\n",
 				r.name, r.memoryN,
 				r.insertMops, r.insertMin, r.insertMax,
 				r.loadMops, r.loadMin, r.loadMax,
 				r.delMops, r.delMin, r.delMax,
 				r.retainedMiB, r.retainedBPE,
 				r.allocatedMiB, r.allocatedBPE,
+				r.mapHeap,
 			)
 		}
 	}
@@ -340,6 +351,18 @@ func allocDeltaBytes(before, after uint64) float64 {
 		return 0
 	}
 	return float64(after - before)
+}
+
+// Sample the last map at this scale outside the timed operations. Keep the
+// empty map and the prebuilt input keys live, as they were for the full sample.
+func stableMapHeap[K comparable](m stableMapOps[K], keys []K, baseline uint64, fullBytes float64) string {
+	runtime.GC()
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	runtime.KeepAlive(m)
+	runtime.KeepAlive(keys)
+	return fmt.Sprintf("map heap after GC: %.2f MiB after insert (n=%d), %.2f MiB after delete (n=0)",
+		fullBytes/(1<<20), len(keys), allocDeltaBytes(baseline, mem.HeapAlloc)/(1<<20))
 }
 
 type stableMemoryTotal struct {
