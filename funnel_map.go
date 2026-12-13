@@ -2,7 +2,6 @@ package cc
 
 import (
 	"cmp"
-	"math/bits"
 	"math/rand/v2"
 	"runtime"
 	"sync/atomic"
@@ -875,6 +874,8 @@ func (m *FunnelMap[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 //     helps complete copying and restarts. A key may be visited again.
 //   - Provides weakly consistent iteration: entries may be updated, added,
 //     or removed concurrently, and may or may not be observed.
+//   - With [WithAutoShrink], deletions may trigger one shrink after the scan
+//     releases its locks.
 //
 // Parameters:
 //   - yield: user function applied to each key-value pair.
@@ -889,6 +890,14 @@ restart:
 	it := MapEntry[K, V]{
 		loaded: true,
 	}
+	// Reset on restart so old deletes cannot undo a concurrent Grow.
+	// Local atomic uint32 avoids carrying a loop flag in a register across yield:
+	// 0 = disabled, 1 = armed (auto-shrink on), 2 = deleted.
+	var initShrink uint32
+	if m.shrinkOn {
+		initShrink = 1
+	}
+	shrinkState := initShrink
 
 	// Writers and copiers use the same root lock. Validate the table after
 	// locking, including for overflow entries, before invoking user code.
@@ -951,6 +960,9 @@ restart:
 				}
 				storePtr(b.At(j), newEntry)
 			case deleteOp:
+				if atomic.LoadUint32(&shrinkState) == 1 {
+					atomic.StoreUint32(&shrinkState, 2)
+				}
 				storePtr(b.At(j), nil)
 				meta = setByte(meta, h2Empty, j)
 				storeUint64(&b.meta, meta)
@@ -961,7 +973,7 @@ restart:
 
 			if !shouldContinue {
 				b.Unlock()
-				return
+				goto done
 			}
 		}
 		b.Unlock()
@@ -969,30 +981,52 @@ restart:
 
 	// Walk the live skip list. A copy would share its nodes but update
 	// a separate count when a callback deletes one.
-	head := table.overflow.loadHead()
-	if head == nil {
+	if head := table.overflow.loadHead(); head != nil {
+		var nanPrevs skipNodeArray[K, V]
+		for node := head.next(0); node != nil; node = node.next(0) {
+			k := node.key
+			var h1v uintptr
+			if m.intKey {
+				h1v = intHash[K](noescape(unsafe.Pointer(&k))) / fEntriesPerBucket
+			} else if k == k {
+				h1v = h1(m.keyHash(noescape(unsafe.Pointer(&k)), m.seed))
+			}
+			// NaNs have no matching key writer. Root zero serializes traversals
+			// that modify these nodes and participates in the resize barrier.
+			b := table.buckets.At(h1v & table.mask)
+			if !lockRoot(b) {
+				goto restart
+			}
+			it.op = cancelOp
+			shouldContinue := table.overflow.computeNode(node, &nanPrevs, &it, yield)
+			b.Unlock()
+			if it.op == deleteOp && atomic.LoadUint32(&shrinkState) == 1 {
+				atomic.StoreUint32(&shrinkState, 2)
+			}
+			if !shouldContinue {
+				break
+			}
+		}
+	}
+
+done:
+	if atomic.LoadUint32(&shrinkState) == 2 {
+		m.shrinkAfterRange(table)
+	}
+}
+
+// Only shrink the scanned table. tryResize rechecks the table and load
+// after taking ownership, without retrying on a replacement table.
+//
+//go:noinline
+func (m *FunnelMap[K, V]) shrinkAfterRange(table *funnelTable[K, V]) {
+	if !m.shrinkOn || loadPtr(&m.rs) != nil {
 		return
 	}
-	var nanPrevs skipNodeArray[K, V]
-	for node := head.next(0); node != nil; node = node.next(0) {
-		k := node.key
-		var h1v uintptr
-		if m.intKey {
-			h1v = intHash[K](noescape(unsafe.Pointer(&k))) / fEntriesPerBucket
-		} else if k == k {
-			h1v = h1(m.keyHash(noescape(unsafe.Pointer(&k)), m.seed))
-		}
-		// NaNs have no matching key writer. Root zero serializes traversals
-		// that modify these nodes and participates in the resize barrier.
-		b := table.buckets.At(h1v & table.mask)
-		if !lockRoot(b) {
-			goto restart
-		}
-		shouldContinue := table.overflow.computeNode(node, &nanPrevs, &it, yield)
-		b.Unlock()
-		if !shouldContinue {
-			return
-		}
+	tableLen := table.mask + 1
+	if m.minLen < tableLen &&
+		int(table.size.Value(0))+table.overflow.Size() < int(tableLen*fEntriesPerBucket/shrinkFraction) {
+		m.tryResize(table, mapShrinkHint, automaticShrinkFit)
 	}
 }
 
@@ -1046,11 +1080,16 @@ func (m *FunnelMap[K, V]) resizeLen(table *funnelTable[K, V], hint mapRebuildHin
 	// Clamp the combined count before adding the requested grow reserve.
 	// Independent samples of inline and overflow counts can look negative.
 	size := max(int(table.size.Value(0))+table.overflow.Size(), 0)
-	if sizeAdd == automaticResize {
+	if sizeAdd < 0 {
 		if hint == mapGrowHint && size >= table.growCap {
 			return tableLen << 1
 		}
 		if hint == mapShrinkHint && tableLen > m.minLen && size < int(tableLen*fEntriesPerBucket/shrinkFraction) {
+			if sizeAdd == automaticShrinkFit {
+				// Target at most half of growCap so bulk deletes drop multiple
+				// levels in one rebuild without landing right next to growCap.
+				return min(max(fCalcTableLen(size*2), m.minLen), tableLen>>1)
+			}
 			return tableLen >> 1
 		}
 		return tableLen
@@ -1224,20 +1263,7 @@ func (m *FunnelMap[K, V]) tryResize(table *funnelTable[K, V], hint mapRebuildHin
 		return true
 	}
 
-	cpus := maxProcs()
-	chunks := uint32(calcParallelism(tableLen, cpus*resizeOverPartition))
-	// Determines the concurrent task range for destination buckets.
-	// We iterate based on the "Destination Constraint" to allow lock-free
-	// writes:
-	// - Grow (Pow2):   baseLen == oldLen. Source i moves to Dest i, i+baseLen...
-	// - Shrink (Pow2): baseLen == newLen. Source i, i+baseLen... move to Dest i.
-	// By iterating 0..baseLen and processing all aliasing source buckets
-	// (srcIdx += baseLen) in the inner loop, a single goroutine exclusively
-	// owns the write operations for its assigned destination buckets.
-	baseLen := min(newLen, tableLen)
-	chunkSz := max(uintptr(1), baseLen>>bits.TrailingZeros32(chunks))
-	rs.chunks = chunks
-	rs.chunkSz = chunkSz
+	rs.chunks, rs.chunkSz = mapResizeChunks(tableLen, newLen, maxProcs())
 	rs.oldTable = unsafe.Pointer(table)
 	newTable := newFunnelTable[K, V](newLen)
 	atomic.StorePointer(&rs.newTable, unsafe.Pointer(newTable))
@@ -1272,8 +1298,7 @@ func (m *FunnelMap[K, V]) helpCopyAndWait(rs *funnelRebuildState) {
 		}
 		process--
 		start := uintptr(process) * chunkSz
-		end := min(start+chunkSz, baseLen)
-		m.copyBucket(oldTable, start, end, oldLen, baseLen, newTable)
+		m.copyBucket(oldTable, start, start+chunkSz, oldLen, baseLen, newTable)
 		if atomic.AddUint32(&rs.completed, 1) == chunks {
 			m.copyBucketWithOverflow(oldTable, newTable)
 			atomic.StorePointer(&m.table, unsafe.Pointer(newTable))

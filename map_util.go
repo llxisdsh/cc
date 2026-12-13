@@ -80,9 +80,12 @@ const (
 	resizeOverPartition = 8
 )
 
-// Grow accepts a positive sizeAdd and Shrink uses zero. Automatic resizes
-// recheck the load threshold before choosing a single size step.
-const automaticResize = -1
+// Grow passes a positive sizeAdd and Shrink passes zero. Negative values
+// request a load check after taking ownership of the resize.
+const (
+	automaticResize    = -1 // Double or halve the table.
+	automaticShrinkFit = -2 // Shrink several levels after bulk deletion.
+)
 
 type mapRebuildHint uint8
 
@@ -186,6 +189,16 @@ func cacheHash[K comparable]() bool {
 //go:nosplit
 func calcParallelism(items, cpus uintptr) uintptr {
 	return nextPowOf2(min(items/minBucketsPerCPU, cpus))
+}
+
+// mapResizeChunks partitions source buckets on grow and destination buckets
+// on shrink. Each destination has one writer, even when many sources fold
+// into it. Cap the task count to avoid empty work on large shrinks.
+// Both counts are powers of two, so the chunks cover base exactly.
+func mapResizeChunks(oldLen, newLen, cpus uintptr) (uint32, uintptr) {
+	base := min(oldLen, newLen)
+	chunks := uint32(min(calcParallelism(oldLen, cpus*resizeOverPartition), base))
+	return chunks, base >> bits.TrailingZeros32(chunks)
 }
 
 // calcTableLen computes the bucket count for the table

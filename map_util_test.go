@@ -61,3 +61,23 @@ func TestEntriesPerBucket_Actual(t *testing.T) {
 		t.Fatalf("bucket size=%d want=%d", size, want)
 	}
 }
+
+func TestMapResizeChunks(t *testing.T) {
+	for _, tc := range []struct {
+		oldLen, newLen, cpus uintptr
+		wantChunks           uint32
+	}{
+		{2048, 32, 64, 32}, // At most one task per destination.
+		{128, 64, 8, 32},   // Keep the old table's parallelism.
+		{32, 2048, 64, 8},  // Grow partitions the sources.
+		{128, 32, 1, 8},
+		{512, 128, 3, 32}, // Round up to a power of two.
+	} {
+		chunks, size := mapResizeChunks(tc.oldLen, tc.newLen, tc.cpus)
+		base := min(tc.oldLen, tc.newLen)
+		if chunks != tc.wantChunks || uintptr(chunks)*size != base {
+			t.Errorf("mapResizeChunks(%d, %d, %d) = (%d, %d), want %d chunks covering %d buckets",
+				tc.oldLen, tc.newLen, tc.cpus, chunks, size, tc.wantChunks, base)
+		}
+	}
+}

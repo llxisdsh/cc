@@ -1,7 +1,6 @@
 package cc
 
 import (
-	"math/bits"
 	"math/rand/v2"
 	"runtime"
 	"sync/atomic"
@@ -988,6 +987,8 @@ func (m *Map[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 //     helps complete copying and restarts. A key may be visited again.
 //   - Provides weakly consistent iteration: entries may be updated, added,
 //     or removed concurrently, and may or may not be observed.
+//   - With [WithAutoShrink], deletions may trigger one shrink after the scan
+//     releases its locks. [MapRebuild.ComputeRange] skips this step.
 //
 // Parameters:
 //   - yield: user function applied to each key-value pair.
@@ -1006,8 +1007,17 @@ restart:
 	it := MapEntry[K, V]{
 		loaded: true,
 	}
+	// Reset on restart so old deletes cannot undo a concurrent Grow.
+	// Local atomic uint32 avoids carrying a loop flag in a register across yield:
+	// 0 = disabled, 1 = armed (auto-shrink on), 2 = deleted.
+	var initShrink uint32
+	if m.shrinkOn {
+		initShrink = 1
+	}
+	shrinkState := initShrink
 
-	for i := uintptr(0); i <= table.mask; i++ {
+scan:
+	for i := range table.mask + 1 {
 		root := table.buckets.At(i)
 		// Zero metadata rules out an overflow chain and a locked root.
 		// A public scan must still wait if Rebuild owns an empty table.
@@ -1072,6 +1082,9 @@ restart:
 					}
 					storePtr(b.At(j), newEntry)
 				case deleteOp:
+					if atomic.LoadUint32(&shrinkState) == 1 {
+						atomic.StoreUint32(&shrinkState, 2)
+					}
 					storePtr(b.At(j), nil)
 					meta = setByte(b.trimSpare(meta), h2Empty, j)
 					storeUint64(&b.meta, meta)
@@ -1088,7 +1101,7 @@ restart:
 
 				if !shouldContinue {
 					root.Unlock()
-					return
+					break scan
 				}
 			}
 			if meta&opNextMask == 0 {
@@ -1097,6 +1110,24 @@ restart:
 			prev, b = nextPrev, (*bucket)(b.next)
 		}
 		root.Unlock()
+	}
+	if !ignoreRebuildState && atomic.LoadUint32(&shrinkState) == 2 {
+		m.shrinkAfterRange(table)
+	}
+}
+
+// Only shrink the scanned table. tryResize rechecks the table and load
+// after taking ownership, without retrying on a replacement table.
+//
+//go:noinline
+func (m *Map[K, V]) shrinkAfterRange(table *mapTable) {
+	if !m.shrinkOn || loadPtr(&m.rs) != nil {
+		return
+	}
+	tableLen := table.mask + 1
+	if m.minLen < tableLen &&
+		int(table.size.Value(0)) < int(tableLen*entriesPerBucket/shrinkFraction) {
+		m.tryResize(table, mapShrinkHint, automaticShrinkFit)
 	}
 }
 
@@ -1150,11 +1181,16 @@ func (m *Map[K, V]) resizeLen(table *mapTable, hint mapRebuildHint, sizeAdd int)
 	// A striped sum can briefly look negative. Clamp before adding sizeAdd
 	// so a Grow request still reserves the full number of additional entries.
 	size := max(int(table.size.Value(0)), 0)
-	if sizeAdd == automaticResize {
+	if sizeAdd < 0 {
 		if hint == mapGrowHint && size >= table.growCap {
 			return tableLen << 1
 		}
 		if hint == mapShrinkHint && tableLen > m.minLen && size < int(tableLen*entriesPerBucket/shrinkFraction) {
+			if sizeAdd == automaticShrinkFit {
+				// Target at most half of growCap so bulk deletes drop multiple
+				// levels in one rebuild without landing right next to growCap.
+				return min(max(calcTableLen(size*2), m.minLen), tableLen>>1)
+			}
 			return tableLen >> 1
 		}
 		return tableLen
@@ -1370,19 +1406,7 @@ func (m *Map[K, V]) tryResize(table *mapTable, hint mapRebuildHint, sizeAdd int)
 	}
 
 	cpus := maxProcs()
-	chunks := uint32(calcParallelism(tableLen, cpus*resizeOverPartition))
-	// Determines the concurrent task range for destination buckets.
-	// We iterate based on the "Destination Constraint" to allow lock-free
-	// writes:
-	// - Grow (Pow2):   baseLen == oldLen. Source i moves to Dest i, i+baseLen...
-	// - Shrink (Pow2): baseLen == newLen. Source i, i+baseLen... move to Dest i.
-	// By iterating 0..baseLen and processing all aliasing source buckets
-	// (srcIdx += baseLen) in the inner loop, a single goroutine exclusively
-	// owns the write operations for its assigned destination buckets.
-	baseLen := min(newLen, tableLen)
-	chunkSz := max(uintptr(1), baseLen>>bits.TrailingZeros32(chunks))
-	rs.chunks = chunks
-	rs.chunkSz = chunkSz
+	rs.chunks, rs.chunkSz = mapResizeChunks(tableLen, newLen, cpus)
 	rs.oldTable = unsafe.Pointer(table)
 	newTable := newMapTable(newLen, cpus)
 	atomic.StorePointer(&rs.newTable, unsafe.Pointer(newTable))
@@ -1408,8 +1432,7 @@ func (m *Map[K, V]) helpCopyAndWait(rs *rebuildState) {
 		}
 		process--
 		start := uintptr(process) * chunkSz
-		end := min(start+chunkSz, baseLen)
-		m.copyBucket(oldTable, start, end, oldLen, baseLen, newTable)
+		m.copyBucket(oldTable, start, start+chunkSz, oldLen, baseLen, newTable)
 		if atomic.AddUint32(&rs.completed, 1) == chunks {
 			// Copying completed
 			atomic.StorePointer(&m.table, unsafe.Pointer(newTable))

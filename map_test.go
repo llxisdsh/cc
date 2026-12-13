@@ -279,6 +279,12 @@ func TestMapReadOnlyCallbackAllocations(t *testing.T) {
 			}
 		},
 		"FunnelMap CompareAndSwap miss": func() { f.CompareAndSwap("absent", "v", "w") },
+		"Map ComputeRange": func() {
+			m.ComputeRange(func(*MapEntry[string, string]) bool { return true })
+		},
+		"FunnelMap ComputeRange": func() {
+			f.ComputeRange(func(*MapEntry[string, string]) bool { return true })
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
@@ -3879,6 +3885,220 @@ func TestMapResize(t *testing.T) {
 		t.Fatalf("non-zero total shrinks expected: %d", stats.TotalShrinks)
 	}
 	t.Log(stats.String())
+}
+
+// Map and FunnelMap use the same shrink policy but different bucket widths.
+func testComputeRangeAutoShrink[M interface {
+	Store(int, int)
+	Load(int) (int, bool)
+	Grow(int)
+	Size() int
+	ComputeRange(func(*MapEntry[int, int]) bool)
+}](
+	t *testing.T, slots uintptr, newMap func(...func(*MapConfig)) M,
+	roots func(M) uintptr, copying func(M) bool,
+) {
+	t.Helper()
+	for _, tc := range []struct {
+		name string
+		auto bool
+		keep int
+	}{
+		{"disabled", false, 0},
+		{"deleteAll", true, 0},
+		{"earlyStop", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := []func(*MapConfig){WithCapacity(int(minTableLen * slots))}
+			if tc.auto {
+				opts = append(opts, WithAutoShrink())
+			}
+			m := newMap(opts...)
+			floor := roots(m)
+			n := int(floor*slots) * 8
+			for k := range n {
+				m.Store(k, k)
+			}
+			grown := roots(m)
+			if grown <= floor {
+				t.Fatalf("table did not grow beyond %d buckets", floor)
+			}
+			left := n
+			m.ComputeRange(func(e *MapEntry[int, int]) bool {
+				e.Delete()
+				left--
+				return tc.keep == 0 || left > tc.keep
+			})
+			wantRoots := grown
+			if tc.auto {
+				wantRoots = floor
+			}
+			if left != tc.keep || m.Size() != tc.keep || roots(m) != wantRoots {
+				t.Fatalf("left=%d size=%d roots=%d, want size=%d roots=%d",
+					left, m.Size(), roots(m), tc.keep, wantRoots)
+			}
+		})
+	}
+
+	t.Run("noDeletePreservesGrow", func(t *testing.T) {
+		m := newMap(WithAutoShrink())
+		m.Grow(int(minTableLen * slots * 8))
+		grown := roots(m)
+		m.Store(1, 1)
+		m.ComputeRange(func(e *MapEntry[int, int]) bool {
+			e.Update(e.Value() + 1)
+			return true
+		})
+		if grown <= minTableLen || roots(m) != grown {
+			t.Fatalf("expected grown table, roots before=%d after=%d", grown, roots(m))
+		}
+	})
+
+	t.Run("restartPreservesGrow", func(t *testing.T) {
+		const reserve = 1 << 15
+		m := newMap(WithAutoShrink())
+		m.Grow(1024)
+		m.Store(0, 0)
+		m.Store(int(slots), 42)
+		done := make(chan struct{})
+		m.ComputeRange(func(e *MapEntry[int, int]) bool {
+			if e.Key() == 0 {
+				e.Delete()
+				// Grow can publish the copy tasks but cannot copy this locked
+				// bucket yet. The next bucket forces a restart on the new table.
+				go func() {
+					m.Grow(reserve)
+					close(done)
+				}()
+				waitForCondition(t, func() bool { return copying(m) })
+			}
+			return true
+		})
+		<-done
+		if capacity := int(float64(roots(m)*slots) * loadFactor); capacity < reserve+1 || m.Size() != 1 {
+			t.Fatalf("Grow lost after restart: capacity=%d size=%d", capacity, m.Size())
+		}
+	})
+
+	const start = 512
+	threshold := int(start * slots / shrinkFraction)
+	for _, tc := range []struct {
+		name string
+		keep int
+		want uintptr
+	}{
+		{"atThreshold", threshold, start},
+		{"belowThreshold", threshold - 1, start / 2},
+		// Just under 64 buckets' grow limit. Reserve space for new writes.
+		{"headroomOnPartialDelete", int(float64(64*slots)*loadFactor) - 1, 128},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMap(WithAutoShrink())
+			// At growCap the capacity hint may round up to the next table.
+			m.Grow(int(float64(start*slots)*loadFactor) - 1)
+			if got := roots(m); got != start {
+				t.Fatalf("initial roots=%d, want %d", got, start)
+			}
+			for k := range tc.keep + 1 {
+				m.Store(k, k)
+			}
+			m.ComputeRange(func(e *MapEntry[int, int]) bool {
+				if e.Key() == tc.keep {
+					e.Delete()
+				}
+				return true
+			})
+			if m.Size() != tc.keep || roots(m) != tc.want {
+				t.Fatalf("size=%d roots=%d, want %d and %d", m.Size(), roots(m), tc.keep, tc.want)
+			}
+			for k := range tc.keep {
+				if v, ok := m.Load(k); !ok || v != k {
+					t.Fatalf("Load(%d) = (%d, %t), want (%d, true)", k, v, ok, k)
+				}
+			}
+		})
+	}
+
+	t.Run("concurrent", func(t *testing.T) {
+		m := newMap(WithAutoShrink())
+		const stable = -1
+		m.Store(stable, 42)
+		var wg sync.WaitGroup
+		var stop atomic.Bool
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				if v, ok := m.Load(stable); !ok || v != 42 {
+					t.Errorf("stable key lost: (%d, %t)", v, ok)
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; !stop.Load(); i++ {
+				m.Store(i%512, i)
+			}
+		}()
+		for range 8 {
+			for i := range int(minTableLen*slots) * 4 {
+				m.Store(i, i)
+			}
+			m.ComputeRange(func(e *MapEntry[int, int]) bool {
+				if e.Key() != stable {
+					e.Delete()
+				}
+				return true
+			})
+		}
+		stop.Store(true)
+		wg.Wait()
+		if v, ok := m.Load(stable); !ok || v != 42 {
+			t.Fatalf("stable key after concurrent shrink: (%d, %t)", v, ok)
+		}
+	})
+}
+
+func TestMapComputeRangeAutoShrink(t *testing.T) {
+	roots := func(m *Map[int, int]) uintptr {
+		return (*mapTable)(loadPtr(&m.table)).mask + 1
+	}
+	copying := func(m *Map[int, int]) bool {
+		rs := (*rebuildState)(loadPtr(&m.rs))
+		return rs != nil && loadPtr(&rs.newTable) != nil
+	}
+	testComputeRangeAutoShrink(t, entriesPerBucket, NewMap[int, int], roots, copying)
+
+	t.Run("rebuildSkipsShrink", func(t *testing.T) {
+		m := NewMap[int, int](WithAutoShrink())
+		for i := range int(minTableLen*entriesPerBucket) * 8 {
+			m.Store(i, i)
+		}
+		grown := m.stats()
+		m.Rebuild(func(r *MapRebuild[int, int]) {
+			r.ComputeRange(func(e *MapEntry[int, int]) bool {
+				e.Delete()
+				return true
+			})
+		})
+		after := m.stats()
+		if after.Size != 0 || after.RootBuckets != grown.RootBuckets || after.TotalShrinks != 0 {
+			t.Fatalf("Rebuild.ComputeRange unexpected stats: size=%d roots=%d shrinks=%d",
+				after.Size, after.RootBuckets, after.TotalShrinks)
+		}
+
+		// An ordinary scan on the same table should now shrink in one step.
+		m.Store(1, 1)
+		m.ComputeRange(func(e *MapEntry[int, int]) bool {
+			e.Delete()
+			return true
+		})
+		if got := m.stats(); got.Size != 0 || got.RootBuckets != m.minLen || got.TotalShrinks != 1 {
+			t.Fatalf("after ComputeRange: size=%d roots=%d shrinks=%d",
+				got.Size, got.RootBuckets, got.TotalShrinks)
+		}
+	})
 }
 
 func TestMapResize_CounterLenLimit(t *testing.T) {

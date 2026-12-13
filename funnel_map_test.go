@@ -783,3 +783,60 @@ func TestFunnelMapComputeRangeSerializesOverflowUpdates(t *testing.T) {
 		}
 	}
 }
+
+func TestFunnelMapComputeRangeAutoShrink(t *testing.T) {
+	tableLen := func(m *FunnelMap[int, int]) uintptr {
+		return (*funnelTable[int, int])(loadPtr(&m.table)).mask + 1
+	}
+	copying := func(m *FunnelMap[int, int]) bool {
+		rs := (*funnelRebuildState)(loadPtr(&m.rs))
+		return rs != nil && loadPtr(&rs.newTable) != nil
+	}
+	testComputeRangeAutoShrink(t, fEntriesPerBucket, NewFunnelMap[int, int], tableLen, copying)
+
+	t.Run("overflowDeleteOnly", func(t *testing.T) {
+		for _, earlyStop := range []bool{false, true} {
+			t.Run(fmt.Sprintf("earlyStop=%t", earlyStop), func(t *testing.T) {
+				m := NewFunnelMap[int, int](
+					WithAutoShrink(),
+					WithKeyHasher(func(int, uintptr) uintptr { return 0 }),
+				)
+				m.Grow(int(minTableLen * fEntriesPerBucket * 8))
+				grownLen := tableLen(m)
+				if grownLen <= minTableLen {
+					t.Fatalf("table did not grow: %d", grownLen)
+				}
+				inlineCount := int(fEntriesPerBucket)
+				const overflowCount = 16
+				for k := range inlineCount + overflowCount {
+					m.Store(k, k)
+				}
+				// Delete only overflow entries so the inline loop records no deletes.
+				deleted := 0
+				m.ComputeRange(func(e *MapEntry[int, int]) bool {
+					if e.Key() >= inlineCount {
+						e.Delete()
+						deleted++
+						if earlyStop && deleted == overflowCount-1 {
+							return false
+						}
+					}
+					return true
+				})
+				wantSize := inlineCount
+				if earlyStop {
+					wantSize++
+				}
+				if m.Size() != wantSize || tableLen(m) != minTableLen {
+					t.Fatalf("overflow delete did not shrink: size=%d want=%d tableLen=%d wantLen=%d",
+						m.Size(), wantSize, tableLen(m), minTableLen)
+				}
+				for k := range inlineCount {
+					if v, ok := m.Load(k); !ok || v != k {
+						t.Fatalf("Load(%d) = (%d, %t), want (%d, true)", k, v, ok, k)
+					}
+				}
+			})
+		}
+	})
+}
