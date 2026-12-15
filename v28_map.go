@@ -17,13 +17,11 @@ const (
 	// v28EnableDedupVal skips publishing an update when the new value equals
 	// the existing value and a value equality function is available.
 	v28EnableDedupVal = true
-	// v28EnableStoreInGrow lets writers keep retrying against the old table
-	// while a resize leader is allocating/publishing the next table. Keep it
-	// off by default so writers join cooperative resize instead of extending
-	// contention on old buckets.
+	// v28EnableStoreInGrow lets a completed insert skip helping an
+	// ongoing resize. A writer blocked by a full probe window must help.
 	v28EnableStoreInGrow = false
-	// v28EnableAggressiveGrow adds one extra size class on probe-limit resize
-	// or observed concurrent insert pressure during table allocation.
+	// v28EnableAggressiveGrow reserves extra space if other writers
+	// insert between the occupancy sample and winning the resize.
 	v28EnableAggressiveGrow = true
 	// v28EnableSameKeyTombstoneReuse lets a Store revive a tombstone left by
 	// the same key. When disabled, deletes clear both key and value while the
@@ -78,21 +76,16 @@ const (
 	v28Frozen
 )
 
-type v28ResizeHint uint8
-
-const (
-	v28ResizeNormal v28ResizeHint = iota
-	v28ResizeProbeLimit
-	v28ResizeCompact
-)
-
 // V28Map is an experimental SIMD-probed open-addressed map.
 //
 // Each 32-byte bucket stores 28 one-byte tags plus a compact control word.
 // Entries are kept in a separate flat array and addressed by bucket/lane,
 // so probing stays cache-dense while key/value storage remains contiguous.
 // Reads use a bucket version snapshot; writes publish through a short
-// per-bucket writing window, and resize freezes old buckets cooperatively.
+// per-bucket writing window, and resize freezes old buckets before copying them.
+//
+// With [WithAutoShrink], an insertion that triggers tombstone compaction
+// may also shrink a sparse table. Deletion alone does not resize it.
 //
 // Integer keys use the fast integer hash path. For string keys and key types
 // that Go marks as regular memory, V28Map automatically uses an internal
@@ -106,6 +99,7 @@ type V28Map[K comparable, V any] struct {
 	initState atomic.Uint32
 	intKey    bool
 	canDedup  bool
+	shrinkOn  bool
 	seed      uintptr
 	keyHash   HashFunc
 	valEqual  EqualFunc
@@ -125,10 +119,10 @@ type v28Table[K comparable, V any] struct {
 	growCap       int
 	chunkSz       uintptr
 	chunks        uint32
-	allocating    atomic.Uint32
-	copyIdx       atomic.Uint32
-	copyDone      atomic.Uint32
-	copyMaxProbe  atomic.Uintptr
+	allocating    atomic.Uint32  // 0 idle, 1 resize claimed, 2 waiter seen
+	copyIdx       atomic.Uint32  // Next source chunk to claim
+	copyDone      atomic.Uint32  // Completed source chunks
+	copyMaxProbe  atomic.Uintptr // Longest probe while copying into this table
 	bucketBacking unsafe.Pointer
 }
 
@@ -190,6 +184,7 @@ func (m *V28Map[K, V]) init(cfg *MapConfig) {
 		m.valEqual = cfg.valEqual
 	}
 	m.canDedup = canDedupValue[V](m.valEqual, cfg.valEqual)
+	m.shrinkOn = cfg.autoShrink
 	m.seed = uintptr(rand.Uint64())
 	m.minLen = v28CalcBucketLen(cfg.capacity)
 	m.table.Store(newV28Table[K, V](m.minLen))
@@ -354,7 +349,7 @@ func (m *V28Map[K, V]) Compute(key K, fn func(e *MapEntry[K, V])) (actual V, loa
 			}
 			return actual, loaded
 		case v28Full:
-			table = m.tryResize(table, int(table.size.Value(v28CntOccupied)), v28ResizeProbeLimit)
+			table = m.tryResize(table, probeLimitReached)
 		case v28Frozen:
 			table = m.helpResize(table)
 		}
@@ -515,7 +510,7 @@ func (m *V28Map[K, V]) store(key *K, val *V, onlyIfAbsent bool) (actual V, loade
 			}
 			return actual, loaded
 		case v28Full:
-			table = m.tryResize(table, int(table.size.Value(v28CntOccupied)), v28ResizeProbeLimit)
+			table = m.tryResize(table, probeLimitReached)
 		case v28Frozen:
 			table = m.helpResize(table)
 		}
@@ -1068,102 +1063,72 @@ func (m *V28Map[K, V]) computeIn(
 }
 
 func (m *V28Map[K, V]) resizeIfNeeded(table *v28Table[K, V]) {
-	if v28EnableStoreInGrow {
-		if table.allocating.Load() != 0 {
-			return
-		}
-	}
-	occupied := int(table.size.Value(v28CntOccupied))
-	if occupied >= table.growCap {
-		m.tryResize(table, occupied, v28ResizeNormal)
+	if v28EnableStoreInGrow && table.allocating.Load() != 0 {
 		return
 	}
-
-	// Keep resize frequency low on write-heavy workloads. Tombstones remain
-	// physical occupancy and are compacted when normal grow or probe-limit
-	// resize happens; tryResize sizes the next table from live entries.
-	//
-	// The old eager compact threshold is intentionally disabled for now. It can
-	// reduce miss-path tombstone drag, but it may trigger full-table copy long
-	// before physical occupancy reaches growCap.
-	//
-	// tombstones := int(table.size.Value(v28CntTombstones))
-	// live := occupied - tombstones
-	// if tombstones > v28SlotsPerBucket && tombstones > live/4 {
-	// 	m.tryResize(table, occupied, v28ResizeCompact)
-	// }
+	// Count tombstones toward growCap. A separate tombstone threshold
+	// could force a full copy even when inserts can still reuse lanes.
+	occupied := int(table.size.Value(v28CntOccupied))
+	if occupied >= table.growCap {
+		m.tryResize(table, occupied)
+	}
 }
 
-func (m *V28Map[K, V]) tryResize(old *v28Table[K, V], occupied int, hint v28ResizeHint) *v28Table[K, V] {
+func (m *V28Map[K, V]) tryResize(old *v28Table[K, V], occupied int) *v28Table[K, V] {
 	if table := m.table.Load(); table != old {
 		return table
 	}
-	next := old.nextTable.Load()
-	if next == nil {
-		if old.allocating.CompareAndSwap(0, 1) {
-			// Base sizing follows the live entry count. At the normal grow
-			// threshold this rounds to 2x; tombstone-heavy resize can stay at
-			// the same size and compact tombstone slots away.
-			tombstones := int(old.size.Value(v28CntTombstones))
-			live := occupied - tombstones
-			nextLen := v28CalcBucketLen(live)
-			nextLen = max(nextLen, m.minLen)
-			aggressive := hint == v28ResizeProbeLimit
-			if v28EnableAggressiveGrow {
-				curOccupied := int(old.size.Value(v28CntOccupied))
-				occupiedInResize := curOccupied - occupied
-				aggressive = aggressive || occupiedInResize >= 2
-			}
-			// Probe-limit resize or observed concurrent insert pressure gets
-			// one extra size class, capped at 4x the old table.
-			if aggressive {
-				nextLen = min(nextLen<<1, old.bucketLen()<<2)
-			}
-			// The live count can miss inserts into unfrozen slots.
-			// Keep the old capacity so those inserts will fit.
-			nextLen = max(nextLen, old.bucketLen())
-			next = newV28Table[K, V](nextLen)
-			old.nextTable.Store(next)
-		} else {
-			if v28EnableStoreInGrow {
-				return old
-			}
-			for next == nil {
-				runtime.Gosched()
-				next = old.nextTable.Load()
-			}
+	if old.allocating.Load() != 0 || !old.allocating.CompareAndSwap(0, probeAllocating) {
+		if v28EnableStoreInGrow && occupied != probeLimitReached {
+			return old
 		}
+		return m.helpResize(old)
 	}
+
+	current := int(old.size.Value(v28CntOccupied))
+	live := current - int(old.size.Value(v28CntTombstones))
+	aggressive := occupied == probeLimitReached || v28EnableAggressiveGrow && current-occupied >= 2
+	nextLen, empty := probeResizeLen(old.bucketLen(), m.minLen, live,
+		aggressive, m.shrinkOn, v28CalcBucketLen, old.freezeAndCount, &old.allocating)
+	if !empty && nextLen < old.bucketLen() {
+		nextLen = bucketShrinkLen(old.bucketLen(), nextLen, unsafe.Sizeof(v28Bucket{}))
+	}
+	next := newV28Table[K, V](nextLen)
+	if empty {
+		return publishProbeTable(&m.table, old, next)
+	}
+	old.nextTable.Store(next)
 	return m.helpResizeInto(old, next)
 }
 
 func (m *V28Map[K, V]) helpResize(old *v28Table[K, V]) *v28Table[K, V] {
-	next := old.nextTable.Load()
+	current, next := waitForProbeResize(&m.table, &old.nextTable, old, &old.allocating)
 	if next == nil {
-		return m.tryResize(old, int(old.size.Value(v28CntOccupied)), v28ResizeProbeLimit)
+		return current
 	}
 	return m.helpResizeInto(old, next)
 }
 
+func (old *v28Table[K, V]) freezeAndCount() int {
+	live := 0
+	for i := range old.bucketLen() {
+		words := v28FreezeAndLoadTags(old.buckets.At(i))
+		live += bits.OnesCount32(v28FullBits(words))
+	}
+	return live
+}
+
 func (m *V28Map[K, V]) helpResizeInto(old, next *v28Table[K, V]) *v28Table[K, V] {
-	// Cooperative resize.
-	// Each slot is frozen before it is copied. This removes the old global
-	// freeze barrier while preserving the key rule: a copied slot can no longer
-	// be modified in the old table.
+	// Grow and same-size compaction freeze as they copy. A shrink
+	// has already frozen every source to determine its exact size.
 	for {
 		chunk := old.copyIdx.Add(1) - 1
 		if chunk >= old.chunks {
-			for {
-				table := m.table.Load()
-				if table != old {
-					return table
-				}
-				runtime.Gosched()
-			}
+			return waitForTableChange(&m.table, old, false)
 		}
 		copyMaxProbe := uintptr(0)
 		start := uintptr(chunk) * old.chunkSz
-		end := min(start+old.chunkSz, old.bucketLen())
+		end := start + old.chunkSz
 		copied := uintptr(0)
 		for i := start; i < end; i++ {
 			b := old.buckets.At(i)
@@ -1227,24 +1192,10 @@ func (m *V28Map[K, V]) helpResizeInto(old, next *v28Table[K, V]) *v28Table[K, V]
 		if copied != 0 {
 			next.size.Add(v28CntOccupied, copied)
 		}
-		for {
-			cur := next.copyMaxProbe.Load()
-			if copyMaxProbe <= cur {
-				break
-			}
-			if next.copyMaxProbe.CompareAndSwap(cur, copyMaxProbe) {
-				break
-			}
-		}
+		recordMaxProbe(&next.copyMaxProbe, copyMaxProbe)
 		if old.copyDone.Add(1) == old.chunks {
-			// Adaptive probe limit: tighten based on the max probe distance
-			// actually observed during migration. This allows the window to
-			// shrink when clustering dissipates after table growth or
-			// tombstone compaction, avoiding a permanently inflated miss path.
-			observed := next.copyMaxProbe.Load() + 1
-			nextLen := next.bucketLen()
-			next.probeLimit = min(nextLen, max(observed<<1, calcProbeLimit(nextLen)))
-			m.table.CompareAndSwap(old, next)
+			next.probeLimit = copiedProbeLimit(next.mask+1, next.copyMaxProbe.Load())
+			return publishProbeTable(&m.table, old, next)
 		}
 	}
 }
@@ -1298,7 +1249,7 @@ func newV28Table[K comparable, V any](bucketLen uintptr) *v28Table[K, V] {
 	slotLen := bucketLen * v28SlotsPerBucket
 	growCap := int(float64(slotLen) * v28LoadFactor)
 	cpus := maxProcs()
-	chunks, chunkSz := v28ResizeChunks(bucketLen, cpus)
+	chunks, chunkSz := probeResizeChunks(bucketLen, cpus, v28MinBuckets)
 	buckets, bucketBacking := makeV28Buckets(bucketLen)
 	entries := makeUnsafeSlice[v28Entry[K, V]](slotLen)
 	activeSizeSlots := cpus
@@ -1360,17 +1311,6 @@ func v28CalcBucketLen(capacity int) uintptr {
 }
 
 //go:nosplit
-func v28ResizeChunks(bucketLen, cpus uintptr) (chunks uint32, chunkSz uintptr) {
-	const overCpus = resizeOverPartition
-	want := min(bucketLen/v28MinBuckets, max(cpus*overCpus, 1))
-	if want <= 1 {
-		return 1, bucketLen
-	}
-	c := uint32(1) << (bits.Len32(uint32(want)) - 1)
-	return c, bucketLen >> bits.TrailingZeros32(c)
-}
-
-//go:nosplit
 func (table *v28Table[K, V]) bucketLen() uintptr {
 	return table.mask + 1
 }
@@ -1410,8 +1350,9 @@ func v28FreezeAndLoadTags(b *v28Bucket) archsimd.Uint8x32 {
 		if ctrl&v28WritingMask != 0 {
 			continue
 		}
-		if b.ctrl.CompareAndSwap(ctrl, ctrl|v28WritingMask) {
-			b.ctrl.Store(v28BumpCtrl(ctrl | v28FrozenMask))
+		// Freezing never modifies tags. One CAS excludes writers before
+		// reading them, without an intermediate writing state.
+		if b.ctrl.CompareAndSwap(ctrl, v28BumpCtrl(ctrl|v28FrozenMask)) {
 			return v28LoadTagWords(b)
 		}
 	}

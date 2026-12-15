@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1005,7 +1006,6 @@ func TestV6MapShrink(t *testing.T) {
 	for i := range n {
 		m.Store(i, i)
 	}
-	grown := m.table.Load().bucketLen()
 	for i := range n {
 		if i >= 64 {
 			m.Delete(i)
@@ -1013,8 +1013,9 @@ func TestV6MapShrink(t *testing.T) {
 	}
 	m.Shrink()
 	table := m.table.Load()
-	if table.bucketLen() >= grown {
-		t.Fatalf("Shrink kept bucketLen %d, want < %d", table.bucketLen(), grown)
+	// Explicit Shrink does not keep the automatic compaction reserve.
+	if table.bucketLen() != m.minLen {
+		t.Fatalf("Shrink kept bucketLen %d, want %d", table.bucketLen(), m.minLen)
 	}
 	if got := m.Size(); got != 64 {
 		t.Fatalf("Size after Shrink = %d, want 64", got)
@@ -1097,6 +1098,7 @@ func TestV6MapGrowShrinkConcurrentDataIntegrity(t *testing.T) {
 
 func TestV6MapCloneTo(t *testing.T) {
 	src := NewV6Map[string, int](
+		WithAutoShrink(),
 		WithKeyHasher(func(key string, seed uintptr) uintptr {
 			return uintptr(len(key)) * 31
 		}),
@@ -1121,7 +1123,7 @@ func TestV6MapCloneTo(t *testing.T) {
 			t.Fatalf("clone Load(%d) = (%d, %v), want (%d, true)", i, v, ok, i)
 		}
 	}
-	if clone.seed != src.seed || clone.minLen != src.minLen || clone.intKey != src.intKey {
+	if clone.seed != src.seed || clone.minLen != src.minLen || clone.intKey != src.intKey || !clone.shrinkOn {
 		t.Fatal("CloneTo did not copy configuration")
 	}
 
@@ -1135,6 +1137,9 @@ func TestV6MapCloneTo(t *testing.T) {
 	// Cloning an empty source empties the destination.
 	empty := NewV6Map[string, int]()
 	empty.CloneTo(clone)
+	if clone.shrinkOn {
+		t.Fatal("CloneTo retained the destination's WithAutoShrink option")
+	}
 	if got := clone.Size(); got != 0 {
 		t.Fatalf("clone of empty source Size = %d, want 0", got)
 	}
@@ -1338,7 +1343,14 @@ func TestV6MapFrozenBucketRemainsReadable(t *testing.T) {
 }
 
 func TestV6MapShrinkWithInFlightInserts(t *testing.T) {
-	m := NewFlatMap[int, int](WithKeyHasher(func(k int, _ uintptr) uintptr { return uintptr(k) << 7 }))
+	t.Run("manual", func(t *testing.T) { testV6InFlightInserts(t, false) })
+	t.Run("automatic", func(t *testing.T) { testV6InFlightInserts(t, true) })
+}
+
+func testV6InFlightInserts(t *testing.T, automatic bool) {
+	t.Helper()
+	m := NewFlatMap[int, int](WithAutoShrink(),
+		WithKeyHasher(func(k int, _ uintptr) uintptr { return uintptr(k) << 7 }))
 	m.Grow(8192)
 	old := m.table.Load()
 	// One more insert than a minimum-sized table can physically hold.
@@ -1359,24 +1371,35 @@ func TestV6MapShrinkWithInFlightInserts(t *testing.T) {
 	}
 	entered.Wait()
 	done := make(chan struct{})
-	go func() { m.Shrink(); close(done) }()
+	go func() {
+		if automatic {
+			m.tryResize(old, 0)
+		} else {
+			m.Shrink()
+		}
+		close(done)
+	}()
 	waitForCondition(t, func() bool { return old.allocating.Load() != 0 })
 	close(resume)
 	writers.Wait()
 	<-done
+	if got := m.table.Load().bucketLen(); got >= old.bucketLen() {
+		t.Fatalf("expected shrink: %d -> %d", old.bucketLen(), got)
+	}
 	for k := range keys {
 		if v, ok := m.Load(k); !ok || v != k+1 {
-			t.Fatalf("after Shrink, Load(%d)=(%d, %v)", k, v, ok)
+			t.Fatalf("after shrink, Load(%d)=(%d, %v)", k, v, ok)
 		}
 	}
 	if got := m.Size(); got != keys {
-		t.Fatalf("after Shrink, Size=%d, want %d", got, keys)
+		t.Fatalf("after shrink, Size=%d, want %d", got, keys)
 	}
 }
 
 func TestV6MapAutomaticCompactionKeepsWritableCapacity(t *testing.T) {
 	// Distinct old buckets keep the later writes from reusing any tombstone.
-	m := NewFlatMap[int, int](WithKeyHasher(func(k int, _ uintptr) uintptr { return uintptr(k) << 7 }))
+	m := NewFlatMap[int, int](WithAutoShrink(),
+		WithKeyHasher(func(k int, _ uintptr) uintptr { return uintptr(k) << 7 }))
 	m.Grow(8192)
 	old := m.table.Load()
 	const tombs, live = 1024, 512
@@ -1385,19 +1408,160 @@ func TestV6MapAutomaticCompactionKeepsWritableCapacity(t *testing.T) {
 		m.Delete(k)
 	}
 	// Recreate the gap between a writer observing occupied and winning the
-	// resize. Later inserts fill previously empty slots, leaving the original
-	// tombstones in place. Even twice the minimum capacity cannot fit them.
+	// resize. Concurrent insert pressure sets aggressive=true, so compaction
+	// preserves writable capacity instead of pausing writers to shrink.
 	occupied := int(old.size.Value(v6CntOccupied))
 	for k := tombs; k < tombs+live; k++ {
 		m.Store(k, k)
 	}
-	next := m.tryResize(old, occupied, v6ResizeNormal)
+	next := m.tryResize(old, occupied)
 	if next.bucketLen() < old.bucketLen() || next.size.Value(v6CntTombstones) != 0 || m.Size() != live {
-		t.Fatalf("compaction: %d -> %d buckets, %d tombstones, Size=%d", old.bucketLen(), next.bucketLen(), next.size.Value(v6CntTombstones), m.Size())
+		t.Fatalf("burst compaction: %d -> %d buckets, %d tombstones, Size=%d", old.bucketLen(), next.bucketLen(), next.size.Value(v6CntTombstones), m.Size())
 	}
 	for k := tombs; k < tombs+live; k++ {
 		if v, ok := m.Load(k); !ok || v != k {
-			t.Fatalf("after compaction, Load(%d)=(%d, %v)", k, v, ok)
+			t.Fatalf("after burst compaction, Load(%d)=(%d, %v)", k, v, ok)
 		}
 	}
+}
+
+func TestV6MapAutomaticCompactionCapacity(t *testing.T) {
+	testProbeCompaction(t, NewV6Map[int, int], v6SlotsPerBucket, h2Bits, func(m *V6Map[int, int]) probeTestTable {
+		old := m.table.Load()
+		occupied := int(old.size.Value(v6CntOccupied))
+		return probeTestTable{
+			length:     old.mask + 1,
+			growCap:    old.growCap,
+			tombstones: old.size.Value(v6CntTombstones),
+			compact:    func() { m.tryResize(old, occupied) },
+		}
+	})
+}
+
+// The four probe maps use the same compaction policy. Capture the old
+// table and its sampled occupancy before starting a competing writer.
+type probeTestTable struct {
+	length, tombstones uintptr
+	growCap            int
+	compact            func()
+}
+
+type probeTestMap interface {
+	Store(int, int)
+	Delete(int)
+	Load(int) (int, bool)
+	Size() int
+	Clear()
+}
+
+func testProbeCompaction[M probeTestMap](
+	t *testing.T, newMap func(...func(*MapConfig)) M,
+	lanes, tagBits int, snapshot func(M) probeTestTable,
+) {
+	t.Helper()
+	// Fill one bucket at a time so new keys cannot reuse earlier tombstones.
+	hash := WithKeyHasher(func(k int, _ uintptr) uintptr { return uintptr(k/lanes) << tagBits })
+	t.Run("default", func(t *testing.T) {
+		m := newMap(WithCapacity(256), hash)
+		checkProbeCompaction(t, m, lanes, false, func() probeTestTable { return snapshot(m) })
+	})
+	t.Run("WithAutoShrink", func(t *testing.T) {
+		m := newMap(WithCapacity(256), hash, WithAutoShrink())
+		checkProbeCompaction(t, m, lanes, true, func() probeTestTable { return snapshot(m) })
+	})
+}
+
+func checkProbeCompaction(
+	t *testing.T, m probeTestMap, lanes int, shrink bool, table func() probeTestTable,
+) {
+	t.Helper()
+	minLen := table().length
+	fill := func(keep int) probeTestTable {
+		m.Clear()
+		const peak = 4096
+		for k := range peak {
+			m.Store(k, k+1)
+		}
+		// Leave one fresh bucket before the next occupancy sample.
+		n := table().growCap - lanes
+		for k := peak; k < n; k++ {
+			m.Store(k, k+1)
+		}
+		for k := keep; k < n; k++ {
+			m.Delete(k)
+		}
+		return table()
+	}
+	check := func(t *testing.T, old probeTestTable, want uintptr) {
+		t.Helper()
+		if old.length <= want {
+			t.Fatalf("expected a larger table before compaction, got %d", old.length)
+		}
+		if !shrink {
+			want = old.length
+		}
+		if got := table(); got.length != want || got.tombstones != 0 {
+			t.Fatalf("compaction: %d -> %d, want %d, tombstones=%d",
+				old.length, got.length, want, got.tombstones)
+		}
+	}
+	t.Run("empty", func(t *testing.T) {
+		old := fill(0)
+		old.compact()
+		check(t, old, minLen)
+		if m.Size() != 0 {
+			t.Fatal("compacted empty table contains entries")
+		}
+		m.Store(0, 1)
+		if v, ok := m.Load(0); !ok || v != 1 {
+			t.Fatal("new table is not writable")
+		}
+	})
+	t.Run("store", func(t *testing.T) {
+		// Keep the size samples on one P.
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+		const keep = 64
+		old := fill(keep)
+		for k := old.growCap - lanes; k < old.growCap; k++ {
+			m.Store(k, k+1)
+		}
+		// The last Store must clear tombstones with either setting.
+		check(t, old, 2*minLen)
+		if got := m.Size(); got != keep+lanes {
+			t.Fatalf("Size=%d, want %d", got, keep+lanes)
+		}
+		for k := range keep {
+			if v, ok := m.Load(k); !ok || v != k+1 {
+				t.Fatalf("lost key %d", k)
+			}
+		}
+		for k := old.growCap - lanes; k < old.growCap; k++ {
+			if v, ok := m.Load(k); !ok || v != k+1 {
+				t.Fatalf("lost triggering insert %d", k)
+			}
+		}
+	})
+	t.Run("concurrent", func(t *testing.T) {
+		old := fill(0)
+		n := old.growCap - lanes
+		const extra = 256
+		done := make(chan struct{})
+		go func() {
+			for k := n; k < n+extra; k++ {
+				m.Store(k, k+1)
+			}
+			close(done)
+		}()
+		old.compact()
+		<-done
+		// Late inserts may have triggered another resize by now.
+		if got := m.Size(); got != extra {
+			t.Fatalf("Size=%d, want %d", got, extra)
+		}
+		for k := n; k < n+extra; k++ {
+			if v, ok := m.Load(k); !ok || v != k+1 {
+				t.Fatalf("lost concurrent insert %d", k)
+			}
+		}
+	})
 }

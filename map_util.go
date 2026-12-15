@@ -201,6 +201,133 @@ func mapResizeChunks(oldLen, newLen, cpus uintptr) (uint32, uintptr) {
 	return chunks, base >> bits.TrailingZeros32(chunks)
 }
 
+const (
+	// An exhausted probe window needs a resize even without a size sample.
+	probeLimitReached = -1
+	minSlotsPerChunk  = 32 // DWHT and OFHT use individual slots.
+
+	// The resize owner changes allocating from 0 to 1. A waiting writer
+	// can mark it 2 without taking ownership. The field never resets.
+	// Helpers watch nextTable or the current table pointer for progress.
+	probeAllocating = 1
+	probeContended  = 2
+)
+
+// Probe tables partition the source, even on shrink. Bound the cost of
+// claiming and completing chunks when a small table has many helpers.
+func probeResizeChunks(length, cpus, minChunk uintptr) (uint32, uintptr) {
+	want := min(length/minChunk, cpus*resizeOverPartition)
+	shift := bits.Len(uint(max(want, 1))) - 1
+	return 1 << shift, length >> shift
+}
+
+// probeResizeLen sizes the next table by live entries. Tombstones count
+// toward the resize trigger but need no space in the new table.
+// Until every slot is frozen, in-flight inserts can fill the old table.
+// Keep at least its capacity whenever we skip the separate freeze pass.
+func probeResizeLen(
+	oldLen, minLen uintptr, live int, aggressive, shrinkOn bool,
+	calcLen func(int) uintptr, freezeAndCount func() int, allocating *atomic.Uint32,
+) (length uintptr, empty bool) {
+	fit := max(calcLen(live), minLen)
+	if aggressive {
+		// Probe exhaustion or concurrent inserts justify one extra size
+		// class, capped at four times the old capacity.
+		return max(oldLen, min(fit<<1, oldLen<<2)), false
+	}
+	if !shrinkOn || fit > oldLen>>2 {
+		return max(oldLen, fit), false
+	}
+
+	// Only freeze separately if the estimate fits in a quarter of old.
+	// Leave one class spare so a short burst need not grow the table back.
+	live = freezeAndCount()
+	if live == 0 {
+		return minLen, true
+	}
+	fit = max(calcLen(live), minLen)
+	if fit < oldLen {
+		// Inserts stalled by frozen slots no longer advance the counters.
+		// Keep capacity for those writers and only clear the tombstones.
+		if allocating.Load() == probeContended {
+			return oldLen, false
+		}
+		fit <<= 1
+	}
+	return fit, false
+}
+
+// V6 and V28 can keep reusing tombstones without another resize. After a
+// large shrink, too few lines of bucket metadata leave readers contending
+// with writers indefinitely. Aim for one line per P, but let this reserve
+// retain at most 1/16 of the old table. Explicit Shrink skips the reserve.
+func bucketShrinkLen(oldLen, target, bucketSize uintptr) uintptr {
+	bucketsPerLine := cacheLineSize / bucketSize
+	reserve := min(oldLen/16, nextPowOf2(maxProcs())*bucketsPerLine)
+	return max(target, reserve)
+}
+
+// A resize with no live entries can replace old without publishing a copy
+// target. Clear can also replace old while helpers wait for the allocator.
+func waitForProbeResize[T any](
+	table, next *atomic.Pointer[T], old *T, allocating *atomic.Uint32,
+) (current, target *T) {
+	for spins := 0; ; {
+		if current = table.Load(); current != old {
+			return current, nil
+		}
+		if target = next.Load(); target != nil {
+			return old, target
+		}
+		// This is a sizing hint. A late signal cannot change a chosen target.
+		if allocating.Load() == probeAllocating {
+			allocating.Store(probeContended)
+		}
+		delay(&spins)
+	}
+}
+
+// Bucket writers join a resize before probing. Yield their CPUs to the
+// remaining copiers. Slot writers join later, often just before publication,
+// so a short spin can save a trip through the scheduler.
+func waitForTableChange[T any](table *atomic.Pointer[T], old *T, spin bool) *T {
+	for spins := 0; ; {
+		if current := table.Load(); current != old {
+			return current
+		}
+		if spin {
+			delay(&spins)
+		} else {
+			runtime.Gosched()
+		}
+	}
+}
+
+// Record the longest probe before marking the chunk done. The last copier
+// uses the maximum across all chunks to bound searches in the new table.
+func recordMaxProbe(longest *atomic.Uintptr, probe uintptr) {
+	for prev := longest.Load(); probe > prev; prev = longest.Load() {
+		if longest.CompareAndSwap(prev, probe) {
+			return
+		}
+	}
+}
+
+// Old clusters may have dispersed. Recompute the limit to avoid needless
+// probes on misses while keeping every copied entry reachable.
+func copiedProbeLimit(length, maxProbe uintptr) uintptr {
+	return min(length, max((maxProbe+1)<<1, calcProbeLimit(length)))
+}
+
+// If Clear replaced old, the resize target was discarded. Retrying
+// writers must pick up the current table.
+func publishProbeTable[T any](table *atomic.Pointer[T], old, next *T) *T {
+	if table.CompareAndSwap(old, next) {
+		return next
+	}
+	return table.Load()
+}
+
 // calcTableLen computes the bucket count for the table
 // return value must be a power of 2
 //

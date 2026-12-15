@@ -33,11 +33,7 @@ type MapConfig struct {
 	// The actual capacity will be rounded up to the next power of 2.
 	capacity int
 
-	// autoShrink controls whether the map can automatically shrink
-	// when the load factor falls below the shrink threshold.
-	// When false (default), the map will only grow and never shrink,
-	// which provides better performance but may use more memory.
-	// When true, the map will shrink when occupancy < 1/shrinkFraction.
+	// autoShrink allows sparse tables to shrink automatically.
 	autoShrink bool
 }
 
@@ -54,11 +50,19 @@ func WithCapacity(cap int) func(*MapConfig) {
 	}
 }
 
-// WithAutoShrink configures automatic map shrinking when the load factor
-// falls below the threshold (default: 1/shrinkFraction).
-// Disabled by default to prioritize performance.
-// The V6-backed [FlatMap] retains capacity during automatic compaction.
-// Call its Shrink method to release excess capacity.
+// WithAutoShrink lets a sparse table shrink automatically, down to the
+// minimum set by [WithCapacity]. Automatic shrinking is disabled by default
+// to avoid repeated resizing when the load fluctuates.
+//
+// [Map] and [FunnelMap] may shrink after deletions when the total entry
+// count falls below one eighth of the primary table's slot count.
+//
+// [FlatMap] ([V6Map]), [V28Map], [DWHTMap] and [OFHTMap] check when an
+// insertion triggers tombstone compaction. Deletion alone does not resize
+// these tables. Without this option, compaction retains capacity.
+// Builds that alias a type to [Map] follow Map's behavior.
+//
+// Explicit Shrink calls do not require this option.
 func WithAutoShrink() func(*MapConfig) {
 	return func(c *MapConfig) {
 		c.autoShrink = true

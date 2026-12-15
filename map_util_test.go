@@ -1,6 +1,7 @@
 package cc
 
 import (
+	"sync/atomic"
 	"testing"
 	"unsafe"
 )
@@ -78,6 +79,114 @@ func TestMapResizeChunks(t *testing.T) {
 		if chunks != tc.wantChunks || uintptr(chunks)*size != base {
 			t.Errorf("mapResizeChunks(%d, %d, %d) = (%d, %d), want %d chunks covering %d buckets",
 				tc.oldLen, tc.newLen, tc.cpus, chunks, size, tc.wantChunks, base)
+		}
+	}
+}
+
+func TestProbeResizeChunks(t *testing.T) {
+	for _, tc := range []struct {
+		length, cpus, minChunk uintptr
+		wantChunks             uint32
+	}{
+		{8, 64, 8, 1},
+		{256, 64, minSlotsPerChunk, 8},
+		{4096, 3, 32, 16}, // Round down to a power of two.
+		{65536, 64, 32, 512},
+	} {
+		chunks, size := probeResizeChunks(tc.length, tc.cpus, tc.minChunk)
+		if chunks != tc.wantChunks || uintptr(chunks)*size != tc.length {
+			t.Errorf("probeResizeChunks(%d, %d, %d) = (%d, %d), want %d chunks",
+				tc.length, tc.cpus, tc.minChunk, chunks, size, tc.wantChunks)
+		}
+	}
+}
+
+func TestProbeResizeLen(t *testing.T) {
+	// One entry per slot makes the rounding and headroom easy to check.
+	calcLen := func(n int) uintptr { return nextPowOf2(uintptr(max(n, 1))) }
+	for _, tc := range []struct {
+		estimate, frozen     int // -1 means the freeze pass must not run.
+		aggressive, shrinkOn bool
+		want                 uintptr
+	}{
+		{0, -1, false, false, 256},  // Default compaction skips the freeze pass.
+		{0, 0, false, true, 16},     // Empty after freezing.
+		{64, 64, false, true, 128},  // Exactly a quarter, with one class spare.
+		{65, -1, false, true, 256},  // Compact without shrinking.
+		{0, 200, false, true, 256},  // In-flight inserts filled the old table.
+		{0, -1, true, true, 256},    // A probe failure never shrinks.
+		{256, -1, true, false, 512}, // Extra space under write pressure.
+	} {
+		var allocating atomic.Uint32
+		allocating.Store(probeAllocating)
+		freeze := func() int {
+			if tc.frozen < 0 {
+				t.Fatalf("unexpected freeze for %+v", tc)
+			}
+			return tc.frozen
+		}
+		got, empty := probeResizeLen(256, 16, tc.estimate, tc.aggressive, tc.shrinkOn,
+			calcLen, freeze, &allocating)
+		if got != tc.want || empty != (tc.frozen == 0) {
+			t.Errorf("%+v: length=%d, empty=%v", tc, got, empty)
+		}
+	}
+}
+
+func TestBucketShrinkLen(t *testing.T) {
+	for _, width := range []uintptr{8, 32} { // V6 and V28 metadata
+		lines := nextPowOf2(maxProcs())
+		budget := lines * (cacheLineSize / width)
+		for _, tc := range []struct{ old, target, want uintptr }{
+			{32 * budget, 1, budget},              // Limit by P count.
+			{8 * budget, 1, max(1, budget/2)},     // Limit by old capacity.
+			{32 * budget, 2 * budget, 2 * budget}, // Keep room for live entries.
+		} {
+			if got := bucketShrinkLen(tc.old, tc.target, width); got != tc.want {
+				t.Errorf("width=%d, %d -> %d: got %d, want %d",
+					width, tc.old, tc.target, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestProbeResizeWaitingWriter(t *testing.T) {
+	for _, live := range []int{0, 1} {
+		var allocating atomic.Uint32
+		var table, next atomic.Pointer[int]
+		old, replacement := new(int), new(int)
+		table.Store(old)
+		allocating.Store(probeAllocating)
+		done := make(chan *int, 1)
+		freeze := func() int {
+			// The waiter arrives after the last occupancy sample.
+			go func() {
+				current, target := waitForProbeResize(&table, &next, old, &allocating)
+				if target != nil {
+					done <- target
+				} else {
+					done <- current
+				}
+			}()
+			waitForCondition(t, func() bool { return allocating.Load() == probeContended })
+			return live
+		}
+		length, empty := probeResizeLen(256, 32, live, false, true,
+			calcTableLen, freeze, &allocating)
+		if live == 0 {
+			// A direct publication must wake the waiter without a copy target.
+			publishProbeTable(&table, old, replacement)
+			if length != 32 || !empty {
+				t.Fatalf("empty resize: length=%d, empty=%v", length, empty)
+			}
+		} else {
+			next.Store(replacement)
+			if length != 256 || empty {
+				t.Fatalf("contended resize: length=%d, empty=%v", length, empty)
+			}
+		}
+		if <-done != replacement {
+			t.Fatal("waiter did not pick up the replacement")
 		}
 	}
 }

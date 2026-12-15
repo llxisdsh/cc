@@ -3,7 +3,6 @@
 package cc
 
 import (
-	"math/bits"
 	"math/rand/v2"
 	"runtime"
 	"sync/atomic"
@@ -18,9 +17,10 @@ const (
 	// ofhtEnableAggressiveGrow doubles resize slack when table allocation observes
 	// concurrent inserts after the resize trigger.
 	ofhtEnableAggressiveGrow = true
-	// ofhtEnableStoreInGrow lets writers continue inserting into the old table
-	// while a resize leader is allocating/publishing the new table. Keep it off
-	// when old-table writes or later migration work are expected to be expensive.
+	// ofhtEnableStoreInGrow lets a completed insert skip helping an
+	// ongoing resize. A writer blocked by a full probe window must help.
+	// With it off, writers can copy other chunks while a copier waits
+	// for a busy slot to become safe to freeze.
 	ofhtEnableStoreInGrow = false
 	// ofhtEnableSameKeyTombstoneReuse lets a Store revive a tombstone left by
 	// the same key. When disabled, deletes clear both key and value while the
@@ -63,14 +63,15 @@ const (
 //     retries that slot.
 //   - Writes reserve a slot by CASing its control word to busy, update the
 //     inline key/value fields, then publish a full or deleted control word.
-//   - Resize allocates a next table, cooperatively freezes old slots, copies
-//     frozen full slots, waits for all resize chunks to finish, then publishes
-//     the new table.
+//   - Resize freezes old slots before copying their contents. Only the last
+//     copier publishes the new table. Shrinking also requires a count of live
+//     entries after freezing all slots.
 //   - Deleted slots remain tombstones. With same-key tombstone reuse enabled,
 //     the slot keeps its key but clears its value so only the original key may
 //     revive its own tombstone; arbitrary tombstone reuse could hide an equal
-//     key later in the probe sequence. Tombstones count as occupied until resize
-//     copy compacts them away. Tombstone-heavy rebuilds can compact at the same capacity.
+//     key later in the probe sequence. Tombstones count as occupied until
+//     compaction. With [WithAutoShrink], insertion-triggered compaction may
+//     also shrink a sparse table.
 //   - Probing is bounded by a per-table probeLimit. Exhausting it triggers a
 //     resize, and the published next-table limit is derived from the largest
 //     probe distance observed during copy.
@@ -89,6 +90,7 @@ type OFHTMap[K comparable, V any] struct {
 	initState atomic.Uint32
 	intKey    bool
 	canDedup  bool
+	shrinkOn  bool
 	seed      uintptr
 	keyHash   HashFunc
 	valEqual  EqualFunc
@@ -107,10 +109,10 @@ type ofhtTable[K comparable, V any] struct {
 	growCap      int
 	chunkSz      uintptr
 	chunks       uint32
-	allocating   atomic.Uint32  // 0: no one is allocating, 1: allocating
-	copyIdx      atomic.Uint32  // Next chunk index for cooperative resize
-	copyDone     atomic.Uint32  // Number of resize chunks completed
-	copyMaxProbe atomic.Uintptr // Max probe distance observed during resize copy
+	allocating   atomic.Uint32  // 0 idle, 1 resize claimed, 2 waiter seen
+	copyIdx      atomic.Uint32  // Next source chunk to claim
+	copyDone     atomic.Uint32  // Completed source chunks
+	copyMaxProbe atomic.Uintptr // Longest probe while copying into this table
 }
 
 type ofhtSlot[K comparable, V any] struct {
@@ -152,13 +154,6 @@ const (
 	ofhtStoreFull
 )
 
-type ofhtResizeHint uint8
-
-const (
-	ofhtResizeNormal ofhtResizeHint = iota
-	ofhtResizeProbeLimit
-)
-
 const (
 	// occupied tracks physical slots that are no longer Empty.
 	ofhtCntOccupied = iota
@@ -193,6 +188,7 @@ func (m *OFHTMap[K, V]) init(cfg *MapConfig) {
 		m.valEqual = cfg.valEqual
 	}
 	m.canDedup = canDedupValue[V](m.valEqual, cfg.valEqual)
+	m.shrinkOn = cfg.autoShrink
 
 	m.seed = uintptr(rand.Uint64())
 	m.minLen = ofhtCalcSlotLen(cfg.capacity)
@@ -274,8 +270,7 @@ func (m *OFHTMap[K, V]) Store(key K, value V) {
 		case ofhtStoreFrozen:
 			table = m.helpResize(table)
 		case ofhtStoreFull:
-			occupied := int(table.size.Value(ofhtCntOccupied))
-			table = m.tryResize(table, occupied, ofhtResizeProbeLimit)
+			table = m.tryResize(table, probeLimitReached)
 		}
 	}
 }
@@ -304,8 +299,7 @@ func (m *OFHTMap[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 		case ofhtStoreFrozen:
 			table = m.helpResize(table)
 		case ofhtStoreFull:
-			occupied := int(table.size.Value(ofhtCntOccupied))
-			table = m.tryResize(table, occupied, ofhtResizeProbeLimit)
+			table = m.tryResize(table, probeLimitReached)
 		}
 	}
 }
@@ -874,184 +868,127 @@ func (m *OFHTMap[K, V]) compareAndDeleteIn(
 }
 
 func (m *OFHTMap[K, V]) resizeIfNeeded(table *ofhtTable[K, V]) {
-	if ofhtEnableStoreInGrow {
-		if table.allocating.Load() != 0 {
-			return
-		}
+	if ofhtEnableStoreInGrow && table.allocating.Load() != 0 {
+		return
 	}
-	occupied := table.size.Value(ofhtCntOccupied)
-	if int(occupied) >= table.growCap {
-		m.tryResize(table, int(occupied), ofhtResizeNormal)
+	occupied := int(table.size.Value(ofhtCntOccupied))
+	if occupied >= table.growCap {
+		m.tryResize(table, occupied)
 	}
 }
 
-func (m *OFHTMap[K, V]) tryResize(old *ofhtTable[K, V], occupied int, hint ofhtResizeHint) *ofhtTable[K, V] {
+func (m *OFHTMap[K, V]) tryResize(old *ofhtTable[K, V], occupied int) *ofhtTable[K, V] {
 	if table := m.table.Load(); table != old {
 		return table
 	}
-
-	next := old.nextTable.Load()
-	if next == nil {
-		if old.allocating.CompareAndSwap(0, 1) {
-			tombstones := int(old.size.Value(ofhtCntTombstones))
-			live := occupied - tombstones
-			// Base sizing follows the live entry count. At the normal grow
-			// threshold this rounds to 2x; tombstone-heavy resize can stay at
-			// the same size and compact deleted slots away.
-			nextLen := ofhtCalcSlotLen(live)
-			nextLen = max(nextLen, m.minLen)
-			aggressive := hint == ofhtResizeProbeLimit
-			if ofhtEnableAggressiveGrow {
-				curOccupied := int(old.size.Value(ofhtCntOccupied))
-				occupiedInResize := curOccupied - occupied
-				aggressive = aggressive || occupiedInResize >= 2
-			}
-			// Probe-limit resize or observed concurrent insert pressure gets
-			// one extra size class, capped at 4x the old table.
-			if aggressive {
-				slotLen := old.mask + 1
-				nextLen = min(nextLen<<1, slotLen<<2)
-			}
-
-			// The live count can miss inserts into unfrozen slots.
-			// Keep the old capacity so those inserts will fit.
-			nextLen = max(nextLen, old.mask+1)
-			newTable := newOFHTTable[K, V](nextLen)
-			old.nextTable.Store(newTable)
-			next = newTable
-		} else {
-			if ofhtEnableStoreInGrow {
-				// When this switch is on, writers may keep retrying store paths while
-				// resize is still allocating/cooperating. In OFHT, busy-slot handshakes
-				// (ofhtStateBusy) can amplify that contention; turning this switch off
-				// usually makes tryResize progress more smoothly.
-				// Frozen slots will force helping.
-				return old
-			}
-			// Wait for leader to allocate
-			for {
-				next = old.nextTable.Load()
-				if next != nil {
-					break
-				}
-				runtime.Gosched()
-			}
+	if old.allocating.Load() != 0 || !old.allocating.CompareAndSwap(0, probeAllocating) {
+		if ofhtEnableStoreInGrow && occupied != probeLimitReached {
+			return old
 		}
+		return m.helpResize(old)
 	}
+
+	current := int(old.size.Value(ofhtCntOccupied))
+	live := current - int(old.size.Value(ofhtCntTombstones))
+	aggressive := occupied == probeLimitReached || ofhtEnableAggressiveGrow && current-occupied >= 2
+	nextLen, empty := probeResizeLen(old.mask+1, m.minLen, live,
+		aggressive, m.shrinkOn, ofhtCalcSlotLen, old.freezeAndCount, &old.allocating)
+	// If one sample per P can fill the table to growCap, concurrent
+	// bursts can exhaust it again almost immediately after compaction.
+	// Grow one class even if most of the occupied slots are tombstones.
+	if aggressive && current >= old.growCap && old.stripeCap <= ofhtGrowCheckMask+1 {
+		nextLen = max(nextLen, (old.mask+1)<<1)
+	}
+	next := newOFHTTable[K, V](nextLen)
+	if empty {
+		return publishProbeTable(&m.table, old, next)
+	}
+	old.nextTable.Store(next)
 	return m.helpResizeInto(old, next)
 }
 
 func (m *OFHTMap[K, V]) helpResize(old *ofhtTable[K, V]) *ofhtTable[K, V] {
-	for {
-		if table := m.table.Load(); table != old {
-			return table
-		}
+	current, next := waitForProbeResize(&m.table, &old.nextTable, old, &old.allocating)
+	if next == nil {
+		return current
+	}
+	return m.helpResizeInto(old, next)
+}
 
-		next := old.nextTable.Load()
-		if next == nil {
-			runtime.Gosched()
-			continue
+// A busy writer owns the payload until it publishes its final state.
+func (slot *ofhtSlot[K, V]) freeze() uint64 {
+	for {
+		ctrl := slot.ctrl.Load()
+		if ctrl&ofhtFrozen != 0 {
+			return ctrl
 		}
-		return m.helpResizeInto(old, next)
+		if ofhtCtrlState(ctrl) != ofhtStateBusy && slot.ctrl.CompareAndSwap(ctrl, ctrl|ofhtFrozen) {
+			return ctrl
+		}
 	}
 }
 
-func (m *OFHTMap[K, V]) helpResizeInto(old, next *ofhtTable[K, V]) *ofhtTable[K, V] {
-	slotLen := old.mask + 1
-	chunks, chunkSz := old.chunks, old.chunkSz
-	nextLen := next.mask + 1
+func (old *ofhtTable[K, V]) freezeAndCount() int {
+	live := 0
+	for i := range old.mask + 1 {
+		if ofhtCtrlState(old.slots.At(i).freeze()) == ofhtStateFull {
+			live++
+		}
+	}
+	return live
+}
 
-	// Cooperative resize.
-	// Each slot is frozen before it is copied. This removes the old global
-	// freeze barrier while preserving the key rule: a copied slot can no longer
-	// be modified in the old table.
+func (m *OFHTMap[K, V]) helpResizeInto(old, next *ofhtTable[K, V]) *ofhtTable[K, V] {
+	nextLen := next.mask + 1
+	// Grow and same-size compaction freeze as they copy. A shrink
+	// has already frozen every source to determine its exact size.
 	for {
 		chunk := old.copyIdx.Add(1) - 1
-		if chunk >= chunks {
-			// Wait for leader to finish.
-			for {
-				table := m.table.Load()
-				if table != old {
-					return table
-				}
-				runtime.Gosched()
-			}
+		if chunk >= old.chunks {
+			return waitForTableChange(&m.table, old, true)
 		}
-		var copyMaxProbe uintptr
-		start := uintptr(chunk) * chunkSz
-		end := min(start+chunkSz, slotLen)
+		copyMaxProbe := uintptr(0)
+		start := uintptr(chunk) * old.chunkSz
+		end := start + old.chunkSz
 		copied := uintptr(0)
 		for i := start; i < end; i++ {
 			slot := old.slots.At(i)
-			var ctrl uint64
-			for {
-				ctrl = slot.ctrl.Load()
-				if ctrl&ofhtFrozen != 0 {
-					break
-				}
-				if ofhtCtrlState(ctrl) == ofhtStateBusy {
+			ctrl := slot.freeze()
+			if ofhtCtrlState(ctrl) != ofhtStateFull {
+				continue
+			}
+			k := slot.key.ReadUnfenced()
+			v := slot.val.ReadUnfenced()
+			h := ofhtCtrlH2(ctrl)
+			// Until publication other copiers only inspect ctrl. A lost
+			// CAS means the slot is taken for good, so advance the probe.
+			destStart := ofhtStart(h, next.mask)
+			fullCtrl := ofhtCtrlInsert(0, h)
+			probe := uintptr(0)
+			for ; probe < nextLen; probe++ {
+				destSlot := next.slots.At((destStart + probe) & next.mask)
+				if destSlot.ctrl.Load() != 0 || !destSlot.ctrl.CompareAndSwap(0, fullCtrl) {
 					continue
 				}
-				if slot.ctrl.CompareAndSwap(ctrl, ctrl|ofhtFrozen) {
-					break
-				}
+				destSlot.key.WriteUnfenced(k)
+				destSlot.val.WriteUnfenced(v)
+				break
 			}
-
-			if ofhtCtrlState(ctrl) == ofhtStateFull {
-				k := slot.key.ReadUnfenced()
-				v := slot.val.ReadUnfenced()
-				h := ofhtCtrlH2(ctrl)
-				// Inline copyEntry to avoid function call overhead and
-				// keep the copying logic close to the source.
-				destStart := ofhtStart(h, next.mask)
-				probe := uintptr(0)
-				for ; probe < nextLen; probe++ {
-					destSlot := next.slots.At((destStart + probe) & next.mask)
-					destCtrl := destSlot.ctrl.Load()
-					if ofhtCtrlState(destCtrl) != ofhtStateEmpty {
-						continue
-					}
-
-					fullCtrl := ofhtCtrlInsert(destCtrl, h)
-					if !destSlot.ctrl.CompareAndSwap(destCtrl, fullCtrl) {
-						probe--
-						continue
-					}
-
-					destSlot.key.WriteUnfenced(k)
-					destSlot.val.WriteUnfenced(v)
-					break // Successfully copied this entry
-				}
-				if probe >= nextLen {
-					panicOFHTGrowExceededMaxProbeThreshold()
-				}
-				if probe > copyMaxProbe {
-					copyMaxProbe = probe
-				}
-				copied++
+			if probe >= nextLen {
+				panicOFHTGrowExceededMaxProbeThreshold()
 			}
+			if probe > copyMaxProbe {
+				copyMaxProbe = probe
+			}
+			copied++
 		}
 		if copied != 0 {
 			next.size.Add(ofhtCntOccupied, copied)
 		}
-		for {
-			cur := next.copyMaxProbe.Load()
-			if copyMaxProbe <= cur {
-				break
-			}
-			if next.copyMaxProbe.CompareAndSwap(cur, copyMaxProbe) {
-				break
-			}
-		}
-		if old.copyDone.Add(1) == chunks {
-			// Adaptive probe limit: tighten based on the max probe distance
-			// actually observed during migration. This allows the window to
-			// shrink when clustering dissipates after table growth or
-			// tombstone compaction, avoiding a permanently inflated miss path.
-			observed := next.copyMaxProbe.Load() + 1
-			next.probeLimit = min(nextLen, max(observed<<1, calcProbeLimit(nextLen)))
-			m.table.CompareAndSwap(old, next)
-			return next
+		recordMaxProbe(&next.copyMaxProbe, copyMaxProbe)
+		if old.copyDone.Add(1) == old.chunks {
+			next.probeLimit = copiedProbeLimit(next.mask+1, next.copyMaxProbe.Load())
+			return publishProbeTable(&m.table, old, next)
 		}
 	}
 }
@@ -1061,7 +998,7 @@ func newOFHTTable[K comparable, V any](slotLen uintptr) *ofhtTable[K, V] {
 	probeLimit := min(slotLen, calcProbeLimit(slotLen))
 	growCap := int(float64(slotLen) * ofhtLoadFactor)
 	cpus := maxProcs()
-	chunks, chunkSz := ofhtResizeChunks(slotLen, cpus)
+	chunks, chunkSz := probeResizeChunks(slotLen, cpus, minSlotsPerChunk)
 	activeSizeSlots := cpus
 	table := &ofhtTable[K, V]{
 		slots:      makeUnsafeSlice[ofhtSlot[K, V]](slotLen),
@@ -1084,18 +1021,6 @@ func ofhtCalcSlotLen(capacity int) uintptr {
 	const invLoadFactor = 1 / ofhtLoadFactor
 	need := uintptr(float64(capacity+1) * invLoadFactor)
 	return nextPowOf2(max(need, ofhtMinSlots))
-}
-
-//go:nosplit
-func ofhtResizeChunks(slotLen, cpus uintptr) (chunks uint32, chunkSz uintptr) {
-	const overCpus = resizeOverPartition
-	const minSlotsPerCpu = 1
-	want := min(cpus*overCpus, slotLen/minSlotsPerCpu) // slotLen is power-of-two
-	if want <= 1 {
-		return 1, slotLen
-	}
-	c := uint32(1) << (bits.Len32(uint32(want)) - 1) // floorPow2(want)
-	return c, slotLen >> bits.TrailingZeros32(c)
 }
 
 //go:nosplit

@@ -20,13 +20,12 @@ const (
 	// dwhtEnableAggressiveGrow doubles resize slack when table allocation observes
 	// concurrent inserts after the resize trigger.
 	dwhtEnableAggressiveGrow = true
-	// dwhtEnableStoreInGrow lets writers continue inserting into the old table
-	// while a resize leader is allocating/publishing the new table. Keep it off
-	// when old-table writes or later migration work are expected to be expensive.
+	// dwhtEnableStoreInGrow lets a completed insert skip helping an
+	// ongoing resize. A writer blocked by a full probe window must help.
 	dwhtEnableStoreInGrow = true
 	// dwhtEnableSameKeyTombstoneReuse lets a Store revive a tombstone left by
-	// the same key. When enabled, deletes keep only a key-bearing zero-value
-	// entry so the deleted value can be released before resize compaction.
+	// the same key. Deletes only need a fresh key-only entry when the value
+	// has pointers that must be released before compaction.
 	//
 	// Do not add a V6-style terminal tombstone reuse switch here without fresh
 	// proof and benchmarks. In a serial probe, reaching Empty can prove that an
@@ -66,21 +65,20 @@ const (
 //   - Writes publish slot changes with DWCAS, atomically replacing both the
 //     control word and entry pointer. Updates allocate a new immutable entry
 //     and swap the slot to point at it.
-//   - Resize allocates a next table, cooperatively freezes old slots, copies
-//     frozen full slots by reusing their entry pointers, waits for all resize
-//     chunks to finish, then publishes the new table.
+//   - Resize freezes old slots before copying their entry pointers. Only
+//     the last copier publishes the new table. Shrinking also requires a
+//     count of live entries after freezing all slots.
 //   - Deleted slots remain tombstones. With same-key tombstone reuse enabled,
-//     the slot keeps a key-bearing zero-value entry so only the original key may
-//     revive its own tombstone; arbitrary tombstone reuse could hide an equal
-//     key later in the probe sequence. Tombstones count as occupied until resize
-//     copy compacts them away. Tombstone-heavy rebuilds can compact at the same capacity.
+//     only the original key may revive its tombstone. Reusing one for a
+//     different key could hide an equal key later in the probe sequence.
+//     Tombstones count as occupied until compaction. With [WithAutoShrink],
+//     insertion-triggered compaction may also shrink a sparse table.
 //   - Probing is bounded by a per-table probeLimit. Exhausting it triggers a
 //     resize, and the published next-table limit is derived from the largest
 //     probe distance observed during copy.
 //
-// Compared with [OFHTMap], DWHTMap pays one heap object per live entry, but it
-// publishes each slot transition as a single double-word CAS over the control
-// word and entry pointer.
+// Compared with [OFHTMap], DWHTMap pays one heap object per live entry
+// and publishes key/value changes with a single double-word CAS.
 //
 // DWHTMap is zero-value ready.
 // This implementation is built only for !race amd64/arm64 targets with DWCAS
@@ -92,6 +90,7 @@ type DWHTMap[K comparable, V any] struct {
 	intKey         bool
 	canDedup       bool
 	valHasPointers bool
+	shrinkOn       bool
 	seed           uintptr
 	keyHash        HashFunc
 	valEqual       EqualFunc
@@ -110,10 +109,10 @@ type dwhtTable[K comparable, V any] struct {
 	growCap      int
 	chunkSz      uintptr
 	chunks       uint32
-	allocating   atomic.Uint32  // 0: no one is allocating, 1: allocating
-	copyIdx      atomic.Uint32  // Next chunk index for cooperative resize
-	copyDone     atomic.Uint32  // Number of resize chunks completed
-	copyMaxProbe atomic.Uintptr // Max probe distance observed during resize copy
+	allocating   atomic.Uint32  // 0 idle, 1 resize claimed, 2 waiter seen
+	copyIdx      atomic.Uint32  // Next source chunk to claim
+	copyDone     atomic.Uint32  // Completed source chunks
+	copyMaxProbe atomic.Uintptr // Longest probe while copying into this table
 	slotsRaw     unsafe.Pointer // keeps the typed backing array alive for GC
 }
 
@@ -140,12 +139,12 @@ type dwhtSlotView struct {
 	entry unsafe.Pointer
 }
 
-// Reading ctrl and entry takes two loads. A delete between them can expose
-// a tombstone under the old full state. Retry this slot on a version change
-// so a concurrent reinsertion is checked too.
-func (slot *dwhtSlotView) fullEntry(ctrl uint64) unsafe.Pointer {
+// A delete can replace the entry between the ctrl and pointer loads.
+// Retry if we might have read a key-only tombstone. Pointer-free values
+// keep the original immutable entry, and only the same key can revive it.
+func (slot *dwhtSlotView) fullEntry(ctrl uint64, valHasPointers bool) unsafe.Pointer {
 	entry := atomic.LoadPointer(&slot.entry)
-	if atomic.LoadUint64(&slot.ctrl) != ctrl {
+	if valHasPointers && atomic.LoadUint64(&slot.ctrl) != ctrl {
 		return nil
 	}
 	return entry
@@ -203,13 +202,6 @@ const (
 	dwhtStoreFull
 )
 
-type dwhtResizeHint uint8
-
-const (
-	dwhtResizeNormal dwhtResizeHint = iota
-	dwhtResizeProbeLimit
-)
-
 const (
 	// occupied tracks physical slots that are no longer Empty.
 	dwhtCntOccupied = iota
@@ -245,6 +237,7 @@ func (m *DWHTMap[K, V]) init(cfg *MapConfig) {
 	}
 	m.canDedup = canDedupValue[V](m.valEqual, cfg.valEqual)
 	m.valHasPointers = iTypeOf((map[K]V)(nil)).MapType().Elem.PtrBytes != 0
+	m.shrinkOn = cfg.autoShrink
 
 	m.seed = uintptr(rand.Uint64())
 	m.minLen = dwhtCalcSlotLen(cfg.capacity)
@@ -276,7 +269,7 @@ func (m *DWHTMap[K, V]) Load(key K) (value V, ok bool) {
 			if dwhtCtrlH2(ctrl) != h {
 				continue
 			}
-			entryPtr := slot.fullEntry(ctrl)
+			entryPtr := slot.fullEntry(ctrl, m.valHasPointers)
 			if entryPtr == nil {
 				probe--
 				continue
@@ -315,8 +308,7 @@ func (m *DWHTMap[K, V]) Store(key K, value V) {
 		case dwhtStoreFrozen:
 			table = m.helpResize(table)
 		case dwhtStoreFull:
-			occupied := int(table.size.Value(dwhtCntOccupied))
-			table = m.tryResize(table, occupied, dwhtResizeProbeLimit)
+			table = m.tryResize(table, probeLimitReached)
 		}
 	}
 }
@@ -345,8 +337,7 @@ func (m *DWHTMap[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 		case dwhtStoreFrozen:
 			table = m.helpResize(table)
 		case dwhtStoreFull:
-			occupied := int(table.size.Value(dwhtCntOccupied))
-			table = m.tryResize(table, occupied, dwhtResizeProbeLimit)
+			table = m.tryResize(table, probeLimitReached)
 		}
 	}
 }
@@ -510,16 +501,38 @@ func (m *DWHTMap[K, V]) Range(yield func(K, V) bool) {
 	if table == nil {
 		return
 	}
-	for i := uintptr(0); i <= table.mask; i++ {
+	// Keep the value-type check outside the scan loop. With reuse on,
+	// a pointer-free tombstone never clears the entry pointer.
+	if m.valHasPointers || !dwhtEnableSameKeyTombstoneReuse {
+		m.rangeChecked(table, yield)
+		return
+	}
+	for i := range table.mask + 1 {
 		slot := table.slot(i)
 		ctrl := atomic.LoadUint64(&slot.ctrl)
 		if dwhtCtrlState(ctrl) != dwhtStateFull {
 			continue
 		}
-		entryPtr := slot.fullEntry(ctrl)
-		if entryPtr == nil {
-			i--
+		entryPtr := atomic.LoadPointer(&slot.entry)
+		entry := (*dwhtEntry[K, V])(entryPtr)
+		if !yield(entry.key, entry.val) {
+			return
+		}
+	}
+}
+
+func (m *DWHTMap[K, V]) rangeChecked(table *dwhtTable[K, V], yield func(K, V) bool) {
+	for i := range table.mask + 1 {
+		slot := table.slot(i)
+	retrySlot:
+		ctrl := atomic.LoadUint64(&slot.ctrl)
+		if dwhtCtrlState(ctrl) != dwhtStateFull {
 			continue
+		}
+		entryPtr := atomic.LoadPointer(&slot.entry)
+		// A delete that clears or replaces the entry also changes ctrl.
+		if atomic.LoadUint64(&slot.ctrl) != ctrl {
+			goto retrySlot
 		}
 		entry := (*dwhtEntry[K, V])(entryPtr)
 		if !yield(entry.key, entry.val) {
@@ -596,7 +609,7 @@ func (m *DWHTMap[K, V]) storeInto(
 			if dwhtCtrlH2(ctrl) != h {
 				continue
 			}
-			entry := slot.fullEntry(ctrl)
+			entry := slot.fullEntry(ctrl, m.valHasPointers)
 			if entry == nil {
 				probe--
 				continue
@@ -693,7 +706,7 @@ func (m *DWHTMap[K, V]) loadAndUpdateIn(
 			if dwhtCtrlH2(ctrl) != h {
 				continue
 			}
-			entry := slot.fullEntry(ctrl)
+			entry := slot.fullEntry(ctrl, m.valHasPointers)
 			if entry == nil {
 				probe--
 				continue
@@ -805,7 +818,7 @@ func (m *DWHTMap[K, V]) compareAndSwapIn(
 			if dwhtCtrlH2(ctrl) != h {
 				continue
 			}
-			entry := slot.fullEntry(ctrl)
+			entry := slot.fullEntry(ctrl, m.valHasPointers)
 			if entry == nil {
 				probe--
 				continue
@@ -856,7 +869,7 @@ func (m *DWHTMap[K, V]) compareAndDeleteIn(
 			if dwhtCtrlH2(ctrl) != h {
 				continue
 			}
-			entry := slot.fullEntry(ctrl)
+			entry := slot.fullEntry(ctrl, m.valHasPointers)
 			if entry == nil {
 				probe--
 				continue
@@ -889,149 +902,108 @@ func (m *DWHTMap[K, V]) compareAndDeleteIn(
 }
 
 func (m *DWHTMap[K, V]) resizeIfNeeded(table *dwhtTable[K, V]) {
-	if dwhtEnableStoreInGrow {
-		if table.allocating.Load() != 0 {
-			return
-		}
+	if dwhtEnableStoreInGrow && table.allocating.Load() != 0 {
+		return
 	}
 	occupied := int(table.size.Value(dwhtCntOccupied))
 	if occupied >= table.growCap {
-		m.tryResize(table, occupied, dwhtResizeNormal)
+		m.tryResize(table, occupied)
 	}
 }
 
-func (m *DWHTMap[K, V]) tryResize(old *dwhtTable[K, V], occupied int, hint dwhtResizeHint) *dwhtTable[K, V] {
+func (m *DWHTMap[K, V]) tryResize(old *dwhtTable[K, V], occupied int) *dwhtTable[K, V] {
 	if table := m.table.Load(); table != old {
 		return table
 	}
-	next := old.nextTable.Load()
-	if next == nil {
-		if old.allocating.CompareAndSwap(0, 1) {
-			tombstones := int(old.size.Value(dwhtCntTombstones))
-			live := occupied - tombstones
-			// Base sizing follows the live entry count. At the normal grow
-			// threshold this rounds to 2x; tombstone-heavy resize can stay at
-			// the same size and compact deleted slots away.
-			nextLen := dwhtCalcSlotLen(live)
-			nextLen = max(nextLen, m.minLen)
-			aggressive := hint == dwhtResizeProbeLimit
-			if dwhtEnableAggressiveGrow {
-				curOccupied := int(old.size.Value(dwhtCntOccupied))
-				occupiedInResize := curOccupied - occupied
-				aggressive = aggressive || occupiedInResize >= 2
-			}
-			// Probe-limit resize or observed concurrent insert pressure gets
-			// one extra size class, capped at 4x the old table.
-			if aggressive {
-				slotLen := old.mask + 1
-				nextLen = min(nextLen<<1, slotLen<<2)
-			}
-
-			// The live count can miss inserts into unfrozen slots.
-			// Keep the old capacity so those inserts will fit.
-			nextLen = max(nextLen, old.mask+1)
-			newTable := newDWHTTable[K, V](nextLen)
-			old.nextTable.CompareAndSwap(nil, newTable)
-			next = old.nextTable.Load()
-		} else {
-			if dwhtEnableStoreInGrow {
-				// Let the caller retry the write against old while the resize
-				// leader allocates nextTable. Frozen slots will force helping.
-				return old
-			}
-			// Wait for leader to allocate
-			for {
-				next = old.nextTable.Load()
-				if next != nil {
-					break
-				}
-				runtime.Gosched()
-			}
+	if old.allocating.Load() != 0 || !old.allocating.CompareAndSwap(0, probeAllocating) {
+		if dwhtEnableStoreInGrow && occupied != probeLimitReached {
+			return old
 		}
+		return m.helpResize(old)
 	}
+
+	current := int(old.size.Value(dwhtCntOccupied))
+	live := current - int(old.size.Value(dwhtCntTombstones))
+	aggressive := occupied == probeLimitReached || dwhtEnableAggressiveGrow && current-occupied >= 2
+	nextLen, empty := probeResizeLen(old.mask+1, m.minLen, live,
+		aggressive, m.shrinkOn, dwhtCalcSlotLen, old.freezeAndCount, &old.allocating)
+	// If one sample per P can fill the table to growCap, concurrent
+	// bursts can exhaust it again almost immediately after compaction.
+	// Grow one class even if most of the occupied slots are tombstones.
+	if aggressive && current >= old.growCap && old.stripeCap <= dwhtGrowCheckMask+1 {
+		nextLen = max(nextLen, (old.mask+1)<<1)
+	}
+	next := newDWHTTable[K, V](nextLen)
+	if empty {
+		return publishProbeTable(&m.table, old, next)
+	}
+	old.nextTable.Store(next)
 	return m.helpResizeInto(old, next)
 }
 
 func (m *DWHTMap[K, V]) helpResize(old *dwhtTable[K, V]) *dwhtTable[K, V] {
-	for {
-		if table := m.table.Load(); table != old {
-			return table
-		}
+	current, next := waitForProbeResize(&m.table, &old.nextTable, old, &old.allocating)
+	if next == nil {
+		return current
+	}
+	return m.helpResizeInto(old, next)
+}
 
-		next := old.nextTable.Load()
-		if next == nil {
-			runtime.Gosched()
-			continue
+// Freeze the control word before loading the entry. All writers include
+// that word in their DWCAS, so none can change the pointer after this CAS.
+func (slot *dwhtSlotView) freeze() uint64 {
+	for {
+		ctrl := atomic.LoadUint64(&slot.ctrl)
+		if ctrl&dwhtFrozen != 0 || atomic.CompareAndSwapUint64(&slot.ctrl, ctrl, ctrl|dwhtFrozen) {
+			return ctrl
 		}
-		return m.helpResizeInto(old, next)
 	}
 }
 
+func (old *dwhtTable[K, V]) freezeAndCount() int {
+	live := 0
+	for i := range old.mask + 1 {
+		if dwhtCtrlState(old.slot(i).freeze()) == dwhtStateFull {
+			live++
+		}
+	}
+	return live
+}
+
 func (m *DWHTMap[K, V]) helpResizeInto(old, next *dwhtTable[K, V]) *dwhtTable[K, V] {
-	slotLen := old.mask + 1 // power of two
-	chunks, chunkSz := old.chunks, old.chunkSz
 	nextLen := next.mask + 1
-	// Cooperative resize.
-	// Each slot is frozen before it is copied. This removes the old global
-	// freeze barrier while preserving the key rule: a copied slot can no longer
-	// be modified in the old table.
+	// Grow and same-size compaction freeze as they copy. A shrink
+	// has already frozen every source to determine its exact size.
 	for {
 		chunk := old.copyIdx.Add(1) - 1
-		if chunk >= chunks {
-			// Wait for leader to finish.
-			for {
-				table := m.table.Load()
-				if table != old {
-					return table
-				}
-				runtime.Gosched()
-			}
+		if chunk >= old.chunks {
+			return waitForTableChange(&m.table, old, true)
 		}
-		var copyMaxProbe uintptr
-		start := uintptr(chunk) * chunkSz
-		end := min(start+chunkSz, slotLen)
+		copyMaxProbe := uintptr(0)
+		start := uintptr(chunk) * old.chunkSz
+		end := start + old.chunkSz
 		copied := uintptr(0)
 		for i := start; i < end; i++ {
 			slot := old.slot(i)
-			var ctrl uint64
-			var entry unsafe.Pointer
-			for {
-				ctrl = atomic.LoadUint64(&slot.ctrl)
-				if ctrl&dwhtFrozen != 0 {
-					entry = atomic.LoadPointer(&slot.entry)
-					break
-				}
-				entry = atomic.LoadPointer(&slot.entry)
-				if !asm.DWCAS(unsafe.Pointer(slot), ctrl, entry, ctrl|dwhtFrozen, entry) {
-					continue
-				}
-				ctrl |= dwhtFrozen
-				break
-			}
-
+			ctrl := slot.freeze()
 			if dwhtCtrlState(ctrl) != dwhtStateFull {
 				continue
 			}
-			entryPtr := entry
-			if entryPtr == nil {
-				continue
-			}
-
+			entryPtr := atomic.LoadPointer(&slot.entry)
 			h := dwhtCtrlH2(ctrl)
+			// Only copiers see next until every chunk is done. They only
+			// inspect ctrl, so claim the empty slot with a single-word
+			// CAS and let the ordinary pointer store run the write barrier.
 			destStart := dwhtStart(h, next.mask)
+			fullCtrl := dwhtCtrlInsert(0, h)
 			probe := uintptr(0)
 			for ; probe < nextLen; probe++ {
 				destSlot := next.slot((destStart + probe) & next.mask)
-				destCtrl := atomic.LoadUint64(&destSlot.ctrl)
-				if dwhtCtrlState(destCtrl) != dwhtStateEmpty {
+				if atomic.LoadUint64(&destSlot.ctrl) != 0 ||
+					!atomic.CompareAndSwapUint64(&destSlot.ctrl, 0, fullCtrl) {
 					continue
 				}
-				destEntry := atomic.LoadPointer(&destSlot.entry)
-				newCtrl := dwhtCtrlInsert(destCtrl, h)
-				if !asm.DWCAS(unsafe.Pointer(destSlot), destCtrl, destEntry, newCtrl, entryPtr) {
-					probe--
-					continue
-				}
+				destSlot.entry = entryPtr
 				break
 			}
 			if probe >= nextLen {
@@ -1045,24 +1017,10 @@ func (m *DWHTMap[K, V]) helpResizeInto(old, next *dwhtTable[K, V]) *dwhtTable[K,
 		if copied != 0 {
 			next.size.Add(dwhtCntOccupied, copied)
 		}
-		for {
-			cur := next.copyMaxProbe.Load()
-			if copyMaxProbe <= cur {
-				break
-			}
-			if next.copyMaxProbe.CompareAndSwap(cur, copyMaxProbe) {
-				break
-			}
-		}
-		if old.copyDone.Add(1) == chunks {
-			// Adaptive probe limit: tighten based on the max probe distance
-			// actually observed during migration. This allows the window to
-			// shrink when clustering dissipates after table growth or
-			// tombstone compaction, avoiding a permanently inflated miss path.
-			observed := next.copyMaxProbe.Load() + 1
-			next.probeLimit = min(nextLen, max(observed<<1, calcProbeLimit(nextLen)))
-			m.table.CompareAndSwap(old, next)
-			return next
+		recordMaxProbe(&next.copyMaxProbe, copyMaxProbe)
+		if old.copyDone.Add(1) == old.chunks {
+			next.probeLimit = copiedProbeLimit(next.mask+1, next.copyMaxProbe.Load())
+			return publishProbeTable(&m.table, old, next)
 		}
 	}
 }
@@ -1073,7 +1031,7 @@ func newDWHTTable[K comparable, V any](slotLen uintptr) *dwhtTable[K, V] {
 	base, raw := makeDWHTSlots(slotLen)
 	growCap := int(float64(slotLen) * dwhtLoadFactor)
 	cpus := maxProcs()
-	chunks, chunkSz := dwhtResizeChunks(slotLen, cpus)
+	chunks, chunkSz := probeResizeChunks(slotLen, cpus, minSlotsPerChunk)
 	activeSizeSlots := cpus
 	table := &dwhtTable[K, V]{
 		slotsBase:  base,
@@ -1149,18 +1107,6 @@ func dwhtCalcSlotLen(capacity int) uintptr {
 	const invLoadFactor = 1 / dwhtLoadFactor
 	need := uintptr(float64(capacity+1) * invLoadFactor)
 	return nextPowOf2(max(need, dwhtMinSlots))
-}
-
-//go:nosplit
-func dwhtResizeChunks(slotLen, cpus uintptr) (chunks uint32, chunkSz uintptr) {
-	const overCpus = resizeOverPartition
-	const minSlotsPerCpu = 1
-	want := min(cpus*overCpus, slotLen/minSlotsPerCpu) // slotLen is power-of-two
-	if want <= 1 {
-		return 1, slotLen
-	}
-	c := uint32(1) << (bits.Len32(uint32(want)) - 1) // floorPow2(want)
-	return c, slotLen >> bits.TrailingZeros32(c)
 }
 
 //go:nosplit

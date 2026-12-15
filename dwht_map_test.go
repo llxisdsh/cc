@@ -4,6 +4,7 @@ package cc
 
 import (
 	"math/bits"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -527,6 +528,7 @@ func checkDWHTTombstone[V comparable](t *testing.T, value V, reuse bool) {
 	for _, compare := range []bool{false, true} {
 		m.Store(key, value)
 		slot := m.table.Load().slot(0)
+		ctrl := atomic.LoadUint64(&slot.ctrl)
 		old := atomic.LoadPointer(&slot.entry)
 		if compare {
 			if !m.CompareAndDelete(key, value) {
@@ -541,6 +543,11 @@ func checkDWHTTombstone[V comparable](t *testing.T, value V, reuse bool) {
 		}
 		if !reuse && tomb.val != *new(V) {
 			t.Fatalf("tombstone retained value of type %T", value)
+		}
+		// Model a reader paused between its ctrl and entry loads.
+		got := slot.fullEntry(ctrl, m.valHasPointers)
+		if (reuse && got != old) || (!reuse && got != nil) {
+			t.Fatalf("value %T: stale ctrl returned %p, reuse=%v", value, got, reuse)
 		}
 	}
 }
@@ -641,7 +648,13 @@ func TestDWHTMapLongProbeLimitConcurrentBadHashMixed(t *testing.T) {
 }
 
 func TestDWHTMapReadersNeverPublishTombstoneValue(t *testing.T) {
-	m := NewDWHTMap[int, int]()
+	t.Run("value", func(t *testing.T) { testDWHTReaders(t, 42) })
+	t.Run("pointer", func(t *testing.T) { testDWHTReaders(t, new(int)) })
+}
+
+func testDWHTReaders[V comparable](t *testing.T, want V) {
+	t.Helper()
+	m := NewDWHTMap[int, V]()
 	done := make(chan struct{})
 	var readers sync.WaitGroup
 	for range 2 {
@@ -654,13 +667,13 @@ func TestDWHTMapReadersNeverPublishTombstoneValue(t *testing.T) {
 					return
 				default:
 				}
-				if v, ok := m.Load(1); ok && v != 42 {
-					t.Errorf("Load returned tombstone value %d", v)
+				if v, ok := m.Load(1); ok && v != want {
+					t.Errorf("Load returned tombstone value %v", v)
 					return
 				}
-				m.Range(func(_ int, v int) bool {
-					if v != 42 {
-						t.Errorf("Range returned tombstone value %d", v)
+				m.Range(func(_ int, v V) bool {
+					if v != want {
+						t.Errorf("Range returned tombstone value %v", v)
 					}
 					return false
 				})
@@ -668,7 +681,7 @@ func TestDWHTMapReadersNeverPublishTombstoneValue(t *testing.T) {
 		}()
 	}
 	for range 20000 {
-		m.Store(1, 42)
+		m.Store(1, want)
 		m.Delete(1)
 	}
 	close(done)
@@ -676,17 +689,65 @@ func TestDWHTMapReadersNeverPublishTombstoneValue(t *testing.T) {
 }
 
 func TestDWHTMapAutomaticCompactionCapacity(t *testing.T) {
+	testProbeCompaction(t, NewDWHTMap[int, int], 1, 0, func(m *DWHTMap[int, int]) probeTestTable {
+		old := m.table.Load()
+		occupied := int(old.size.Value(dwhtCntOccupied))
+		return probeTestTable{
+			length:     old.mask + 1,
+			growCap:    old.growCap,
+			tombstones: old.size.Value(dwhtCntTombstones),
+			compact:    func() { m.tryResize(old, occupied) },
+		}
+	})
+}
+
+func TestDWHTMapClearWinsDuringCopy(t *testing.T) {
 	m := NewDWHTMap[int, int]()
-	const n = 4096
-	for k := range n {
-		m.Store(k, k)
+	m.Store(1, 1)
+	old := m.table.Load()
+	next := newDWHTTable[int, int](old.mask + 1)
+	old.allocating.Store(probeAllocating)
+	old.nextTable.Store(next)
+	m.Clear()
+	// Simulate a writer that saw next before Clear and finished copying
+	// afterwards. It must not retry its store on the discarded target.
+	if got := m.helpResizeInto(old, next); got != m.table.Load() || got == next {
+		t.Fatal("copy returned the table discarded by Clear")
 	}
+}
+
+func TestDWHTMapProbeLimitHelpsCopy(t *testing.T) {
+	// Four keys share each start slot. Copiers must claim distinct slots
+	// and finish writing the pointers before any writer retries on next.
+	const n = 2048
+	m := NewDWHTMap[int, *int](WithCapacity(n),
+		WithKeyHasher(func(k int, _ uintptr) uintptr { return uintptr(k &^ 3) }))
 	for k := range n {
-		m.Delete(k)
+		v := k + 1
+		m.Store(k, &v)
 	}
 	old := m.table.Load()
-	next := m.tryResize(old, int(old.size.Value(dwhtCntOccupied)), dwhtResizeNormal)
-	if got, want := next.mask+1, old.mask+1; got < want || next.size.Value(dwhtCntTombstones) != 0 {
-		t.Fatalf("compaction: %d -> %d, tombstones=%d", want, got, next.size.Value(dwhtCntTombstones))
+	next := newDWHTTable[int, *int](old.mask + 1)
+	old.allocating.Store(probeAllocating)
+	old.nextTable.Store(next)
+	var helpers sync.WaitGroup
+	for range 8 {
+		helpers.Add(1)
+		go func() {
+			defer helpers.Done()
+			if m.tryResize(old, probeLimitReached) != next {
+				t.Error("exhausted probe window retried on the old table")
+			}
+		}()
+	}
+	helpers.Wait()
+	runtime.GC()
+	if m.table.Load() != next || m.Size() != n {
+		t.Fatal("helpers failed to publish a complete table")
+	}
+	for k := range n {
+		if v, ok := m.Load(k); !ok || v == nil || *v != k+1 {
+			t.Fatalf("lost pointer for key %d", k)
+		}
 	}
 }

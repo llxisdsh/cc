@@ -17,13 +17,11 @@ const (
 	// v6EnableDedupVal skips publishing an update when the new value equals
 	// the existing value and a value equality function is available.
 	v6EnableDedupVal = true
-	// v6EnableStoreInGrow lets writers keep retrying against the old table
-	// while a resize leader is allocating/publishing the next table. Keep it
-	// off by default so writers join cooperative resize instead of extending
-	// contention on old buckets.
+	// v6EnableStoreInGrow lets a completed insert skip helping an
+	// ongoing resize. A writer blocked by a full probe window must help.
 	v6EnableStoreInGrow = false
-	// v6EnableAggressiveGrow adds one extra size class on probe-limit resize
-	// or observed concurrent insert pressure during table allocation.
+	// v6EnableAggressiveGrow reserves extra space if other writers
+	// insert between the occupancy sample and winning the resize.
 	v6EnableAggressiveGrow = true
 	// v6EnableSameKeyTombstoneReuse lets a Store revive a tombstone left by
 	// the same key. When disabled, deletes clear both key and value while the
@@ -96,25 +94,18 @@ const (
 	v6Frozen
 )
 
-// V6 resize reasons. The hint influences target sizing after the winner
-// re-checks the current live/occupied counts.
-type v6ResizeHint uint8
-
-const (
-	v6ResizeNormal v6ResizeHint = iota
-	v6ResizeProbeLimit
-	v6ResizeCompact
-)
-
 // V6Map is an experimental SWAR-probed open-addressed map.
 //
 // Each bucket stores v6SlotsPerBucket one-byte tags plus a compact control
 // word. Entries are kept in a separate flat array and addressed by bucket/lane,
 // so probing stays compact while key/value storage remains contiguous. Reads
 // use a bucket version snapshot; writes publish through a short per-bucket
-// writing window, and resize freezes old buckets cooperatively. Like [OFHTMap],
-// entry payloads are copied through SeqLockSlot so weak-memory architectures do
-// not move large key/value reads outside the version-checked window.
+// writing window. Resize freezes old buckets before copying them. Like
+// [OFHTMap], V6 uses SeqLockSlot to keep key/value reads within the
+// version-checked window on weakly ordered architectures.
+//
+// With [WithAutoShrink], an insertion that triggers tombstone compaction
+// may also shrink a sparse table. Deletion alone does not resize it.
 //
 // Integer keys use the fast integer hash path. Other comparable key shapes
 // keep Go's built-in hasher to preserve == semantics. Use [WithKeyHasherUnsafe]
@@ -133,6 +124,7 @@ type V6Map[K comparable, V any] struct {
 	initState atomic.Uint32
 	intKey    bool
 	canDedup  bool
+	shrinkOn  bool
 	seed      uintptr
 	keyHash   HashFunc
 	valEqual  EqualFunc
@@ -158,10 +150,10 @@ type v6Table[K comparable, V any] struct {
 	growCap      int
 	chunkSz      uintptr
 	chunks       uint32
-	allocating   atomic.Uint32
-	copyIdx      atomic.Uint32
-	copyDone     atomic.Uint32
-	copyMaxProbe atomic.Uintptr
+	allocating   atomic.Uint32  // 0 idle, 1 resize claimed, 2 waiter seen
+	copyIdx      atomic.Uint32  // Next source chunk to claim
+	copyDone     atomic.Uint32  // Completed source chunks
+	copyMaxProbe atomic.Uintptr // Longest probe while copying into this table
 }
 
 // v6Bucket stores the tags and control metadata unified in a single 64-bit word.
@@ -249,6 +241,7 @@ func (m *V6Map[K, V]) init(cfg *MapConfig) {
 		m.valEqual = cfg.valEqual
 	}
 	m.canDedup = canDedupValue[V](m.valEqual, cfg.valEqual)
+	m.shrinkOn = cfg.autoShrink
 	m.seed = uintptr(rand.Uint64())
 	m.minLen = v6CalcBucketLen(cfg.capacity)
 	m.table.Store(newV6Table[K, V](m.minLen))
@@ -466,7 +459,7 @@ func (m *V6Map[K, V]) computeEntry(
 			}
 			return actual, loaded
 		case v6Full:
-			table = m.tryResize(table, int(table.size.Value(v6CntOccupied)), v6ResizeProbeLimit)
+			table = m.tryResize(table, probeLimitReached)
 		case v6Frozen:
 			table = m.helpResize(table)
 		}
@@ -857,7 +850,7 @@ func (m *V6Map[K, V]) store(key *K, val *V, onlyIfAbsent bool) (actual V, loaded
 			}
 			return actual, loaded
 		case v6Full:
-			table = m.tryResize(table, int(table.size.Value(v6CntOccupied)), v6ResizeProbeLimit)
+			table = m.tryResize(table, probeLimitReached)
 		case v6Frozen:
 			table = m.helpResize(table)
 		}
@@ -1316,30 +1309,15 @@ func (m *V6Map[K, V]) computeIn(
 }
 
 func (m *V6Map[K, V]) resizeIfNeeded(table *v6Table[K, V]) {
-	if v6EnableStoreInGrow {
-		if table.allocating.Load() != 0 {
-			return
-		}
-	}
-	occupied := int(table.size.Value(v6CntOccupied))
-	if occupied >= table.growCap {
-		m.tryResize(table, occupied, v6ResizeNormal)
+	if v6EnableStoreInGrow && table.allocating.Load() != 0 {
 		return
 	}
-
-	// Keep resize frequency low on write-heavy workloads. Tombstones remain
-	// physical occupancy and are compacted when normal grow or probe-limit
-	// resize happens; tryResize sizes the next table from live entries.
-	//
-	// The old eager compact threshold is intentionally disabled for now. It can
-	// reduce miss-path tombstone drag, but it may trigger full-table copy long
-	// before physical occupancy reaches growCap.
-	//
-	// tombstones := int(table.size.Value(v6CntTombstones))
-	// live := occupied - tombstones
-	// if tombstones > v6SlotsPerBucket && tombstones > live/4 {
-	// 	m.tryResize(table, occupied, v6ResizeCompact)
-	// }
+	// Count tombstones toward growCap. A separate tombstone threshold
+	// could force a full copy even when inserts can still reuse lanes.
+	occupied := int(table.size.Value(v6CntOccupied))
+	if occupied >= table.growCap {
+		m.tryResize(table, occupied)
+	}
 }
 
 // Grow increases the map's capacity by sizeAdd entries to accommodate future
@@ -1411,34 +1389,23 @@ func (m *V6Map[K, V]) Shrink() {
 	}
 }
 
-// tryResizeLen resizes to a caller-chosen bucket length.
+// tryResizeLen handles explicit Grow and Shrink requests.
 func (m *V6Map[K, V]) tryResizeLen(old *v6Table[K, V], nextLen uintptr) *v6Table[K, V] {
 	if table := m.table.Load(); table != old {
 		return table
 	}
-	next := old.nextTable.Load()
-	if next == nil {
-		if old.allocating.CompareAndSwap(0, 1) {
-			if nextLen < old.bucketLen() {
-				// Writes may already be inside old buckets. Freeze before
-				// counting so every entry we must copy fits in the new table.
-				live := 0
-				for i := uintptr(0); i < old.bucketLen(); i++ {
-					tags := v6FreezeAndLoadTags(old.buckets.At(i))
-					live += bits.OnesCount64(v6FullBits(tags))
-				}
-				nextLen = max(nextLen, v6CalcBucketLen(live), m.minLen)
-			}
-			next = newV6Table[K, V](nextLen)
-			old.nextTable.Store(next)
-		} else {
-			for next == nil {
-				runtime.Gosched()
-				next = old.nextTable.Load()
-			}
-		}
+	if !old.allocating.CompareAndSwap(0, probeAllocating) {
+		return m.helpResize(old)
 	}
-	return m.helpResizeInto(old, next)
+	empty := false
+	if nextLen < old.bucketLen() {
+		// Include writes already inside old buckets. Unlike compaction,
+		// an explicit Shrink asks for the smallest table that fits.
+		live := old.freezeAndCount()
+		nextLen = max(v6CalcBucketLen(live), m.minLen)
+		empty = live == 0
+	}
+	return m.startResize(old, nextLen, empty)
 }
 
 // CloneTo copies all key-value pairs from this map to the destination map.
@@ -1462,6 +1429,7 @@ func (m *V6Map[K, V]) CloneTo(clone *V6Map[K, V]) {
 	clone.keyHash = m.keyHash
 	clone.valEqual = m.valEqual
 	clone.canDedup = m.canDedup
+	clone.shrinkOn = m.shrinkOn
 	clone.minLen = m.minLen
 	occupied := int(table.size.Value(v6CntOccupied))
 	tombstones := int(table.size.Value(v6CntTombstones))
@@ -1472,76 +1440,65 @@ func (m *V6Map[K, V]) CloneTo(clone *V6Map[K, V]) {
 	}
 }
 
-func (m *V6Map[K, V]) tryResize(old *v6Table[K, V], occupied int, hint v6ResizeHint) *v6Table[K, V] {
+func (m *V6Map[K, V]) tryResize(old *v6Table[K, V], occupied int) *v6Table[K, V] {
 	if table := m.table.Load(); table != old {
 		return table
 	}
-	next := old.nextTable.Load()
-	if next == nil {
-		if old.allocating.CompareAndSwap(0, 1) {
-			// Base sizing follows the live entry count. At the normal grow
-			// threshold this rounds to 2x; tombstone-heavy resize can stay at
-			// the same size and compact tombstone slots away.
-			tombstones := int(old.size.Value(v6CntTombstones))
-			live := occupied - tombstones
-			nextLen := v6CalcBucketLen(live)
-			nextLen = max(nextLen, m.minLen)
-			aggressive := hint == v6ResizeProbeLimit
-			if v6EnableAggressiveGrow {
-				curOccupied := int(old.size.Value(v6CntOccupied))
-				occupiedInResize := curOccupied - occupied
-				aggressive = aggressive || occupiedInResize >= 2
-			}
-			// Probe-limit resize or observed concurrent insert pressure gets
-			// one extra size class, capped at 4x the old table.
-			if aggressive {
-				nextLen = min(nextLen<<1, old.bucketLen()<<2)
-			}
-			// The live count can miss inserts into unfrozen slots.
-			// Keep the old capacity so those inserts will fit.
-			nextLen = max(nextLen, old.bucketLen())
-			next = newV6Table[K, V](nextLen)
-			old.nextTable.Store(next)
-		} else {
-			if v6EnableStoreInGrow {
-				return old
-			}
-			for next == nil {
-				runtime.Gosched()
-				next = old.nextTable.Load()
-			}
+	if old.allocating.Load() != 0 || !old.allocating.CompareAndSwap(0, probeAllocating) {
+		if v6EnableStoreInGrow && occupied != probeLimitReached {
+			return old
 		}
+		return m.helpResize(old)
 	}
+
+	current := int(old.size.Value(v6CntOccupied))
+	live := current - int(old.size.Value(v6CntTombstones))
+	aggressive := occupied == probeLimitReached || v6EnableAggressiveGrow && current-occupied >= 2
+	nextLen, empty := probeResizeLen(old.bucketLen(), m.minLen, live,
+		aggressive, m.shrinkOn, v6CalcBucketLen, old.freezeAndCount, &old.allocating)
+	if !empty && nextLen < old.bucketLen() {
+		nextLen = bucketShrinkLen(old.bucketLen(), nextLen, unsafe.Sizeof(v6Bucket{}))
+	}
+	return m.startResize(old, nextLen, empty)
+}
+
+func (m *V6Map[K, V]) startResize(old *v6Table[K, V], nextLen uintptr, empty bool) *v6Table[K, V] {
+	next := newV6Table[K, V](nextLen)
+	if empty {
+		return publishProbeTable(&m.table, old, next)
+	}
+	old.nextTable.Store(next)
 	return m.helpResizeInto(old, next)
 }
 
 func (m *V6Map[K, V]) helpResize(old *v6Table[K, V]) *v6Table[K, V] {
-	next := old.nextTable.Load()
+	current, next := waitForProbeResize(&m.table, &old.nextTable, old, &old.allocating)
 	if next == nil {
-		return m.tryResize(old, int(old.size.Value(v6CntOccupied)), v6ResizeProbeLimit)
+		return current
 	}
 	return m.helpResizeInto(old, next)
 }
 
+func (old *v6Table[K, V]) freezeAndCount() int {
+	live := 0
+	for i := range old.bucketLen() {
+		tags := v6FreezeAndLoadTags(old.buckets.At(i))
+		live += bits.OnesCount64(v6FullBits(tags))
+	}
+	return live
+}
+
 func (m *V6Map[K, V]) helpResizeInto(old, next *v6Table[K, V]) *v6Table[K, V] {
-	// Cooperative resize.
-	// Each slot is frozen before it is copied. This removes the old global
-	// freeze barrier while preserving the key rule: a copied slot can no longer
-	// be modified in the old table.
+	// Grow and same-size compaction freeze as they copy. A shrink
+	// has already frozen every source to determine its exact size.
 	for {
 		chunk := old.copyIdx.Add(1) - 1
 		if chunk >= old.chunks {
-			for {
-				table := m.table.Load()
-				if table != old {
-					return table
-				}
-				runtime.Gosched()
-			}
+			return waitForTableChange(&m.table, old, false)
 		}
 		copyMaxProbe := uintptr(0)
 		start := uintptr(chunk) * old.chunkSz
-		end := min(start+old.chunkSz, old.bucketLen())
+		end := start + old.chunkSz
 		copied := uintptr(0)
 		for i := start; i < end; i++ {
 			b := old.buckets.At(i)
@@ -1595,24 +1552,10 @@ func (m *V6Map[K, V]) helpResizeInto(old, next *v6Table[K, V]) *v6Table[K, V] {
 		if copied != 0 {
 			next.size.Add(v6CntOccupied, copied)
 		}
-		for {
-			cur := next.copyMaxProbe.Load()
-			if copyMaxProbe <= cur {
-				break
-			}
-			if next.copyMaxProbe.CompareAndSwap(cur, copyMaxProbe) {
-				break
-			}
-		}
+		recordMaxProbe(&next.copyMaxProbe, copyMaxProbe)
 		if old.copyDone.Add(1) == old.chunks {
-			// Adaptive probe limit: tighten based on the max probe distance
-			// actually observed during migration. This allows the window to
-			// shrink when clustering dissipates after table growth or
-			// tombstone compaction, avoiding a permanently inflated miss path.
-			observed := next.copyMaxProbe.Load() + 1
-			nextLen := next.bucketLen()
-			next.probeLimit = min(nextLen, max(observed<<1, calcProbeLimit(nextLen)))
-			m.table.CompareAndSwap(old, next)
+			next.probeLimit = copiedProbeLimit(next.mask+1, next.copyMaxProbe.Load())
+			return publishProbeTable(&m.table, old, next)
 		}
 	}
 }
@@ -1650,7 +1593,7 @@ func newV6Table[K comparable, V any](bucketLen uintptr) *v6Table[K, V] {
 	slotLen := bucketLen * v6SlotsPerBucket
 	growCap := int(float64(slotLen) * v6LoadFactor)
 	cpus := maxProcs()
-	chunks, chunkSz := v6ResizeChunks(bucketLen, cpus)
+	chunks, chunkSz := probeResizeChunks(bucketLen, cpus, v6MinBuckets)
 	buckets := makeUnsafeSlice[v6Bucket](bucketLen)
 	entries := makeUnsafeSlice[SeqLockSlot[v6Entry[K, V]]](slotLen)
 	activeSizeSlots := cpus
@@ -1690,17 +1633,6 @@ func v6CalcBucketLen(capacity int) uintptr {
 	needSlots := uintptr(float64(capacity+1) * invLoadFactor)
 	needBuckets := (needSlots + v6SlotsPerBucket - 1) / v6SlotsPerBucket
 	return nextPowOf2(max(needBuckets, uintptr(v6MinBuckets)))
-}
-
-//go:nosplit
-func v6ResizeChunks(bucketLen, cpus uintptr) (chunks uint32, chunkSz uintptr) {
-	const overCpus = resizeOverPartition
-	want := min(bucketLen/v6MinBuckets, max(cpus*overCpus, 1))
-	if want <= 1 {
-		return 1, bucketLen
-	}
-	c := uint32(1) << (bits.Len32(uint32(want)) - 1)
-	return c, bucketLen >> bits.TrailingZeros64(uint64(c))
 }
 
 //go:nosplit

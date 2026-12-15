@@ -646,17 +646,14 @@ func TestV28MapBucketAndEntryAlignment(t *testing.T) {
 }
 
 func TestV28MapAutomaticCompactionCapacity(t *testing.T) {
-	m := NewV28Map[int, int]()
-	const n = 4096
-	for k := range n {
-		m.Store(k, k)
-	}
-	for k := range n {
-		m.Delete(k)
-	}
-	old := m.table.Load()
-	next := m.tryResize(old, int(old.size.Value(v28CntOccupied)), v28ResizeNormal)
-	if got, want := next.bucketLen(), old.bucketLen(); got < want || next.size.Value(v28CntTombstones) != 0 {
-		t.Fatalf("compaction: %d -> %d, tombstones=%d", want, got, next.size.Value(v28CntTombstones))
-	}
+	testProbeCompaction(t, NewV28Map[int, int], v28SlotsPerBucket, 8, func(m *V28Map[int, int]) probeTestTable {
+		old := m.table.Load()
+		occupied := int(old.size.Value(v28CntOccupied))
+		return probeTestTable{
+			length:     old.mask + 1,
+			growCap:    old.growCap,
+			tombstones: old.size.Value(v28CntTombstones),
+			compact:    func() { m.tryResize(old, occupied) },
+		}
+	})
 }

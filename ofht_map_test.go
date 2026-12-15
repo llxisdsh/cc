@@ -576,17 +576,29 @@ func TestOFHTMapLongProbeLimitConcurrentBadHashMixed(t *testing.T) {
 }
 
 func TestOFHTMapAutomaticCompactionCapacity(t *testing.T) {
+	testProbeCompaction(t, NewOFHTMap[int, int], 1, 0, func(m *OFHTMap[int, int]) probeTestTable {
+		old := m.table.Load()
+		occupied := int(old.size.Value(ofhtCntOccupied))
+		return probeTestTable{
+			length:     old.mask + 1,
+			growCap:    old.growCap,
+			tombstones: old.size.Value(ofhtCntTombstones),
+			compact:    func() { m.tryResize(old, occupied) },
+		}
+	})
+}
+
+func TestOFHTMapClearWinsDuringCopy(t *testing.T) {
 	m := NewOFHTMap[int, int]()
-	const n = 4096
-	for k := range n {
-		m.Store(k, k)
-	}
-	for k := range n {
-		m.Delete(k)
-	}
+	m.Store(1, 1)
 	old := m.table.Load()
-	next := m.tryResize(old, int(old.size.Value(ofhtCntOccupied)), ofhtResizeNormal)
-	if got, want := next.mask+1, old.mask+1; got < want || next.size.Value(ofhtCntTombstones) != 0 {
-		t.Fatalf("compaction: %d -> %d, tombstones=%d", want, got, next.size.Value(ofhtCntTombstones))
+	next := newOFHTTable[int, int](old.mask + 1)
+	old.allocating.Store(probeAllocating)
+	old.nextTable.Store(next)
+	m.Clear()
+	// Simulate a writer that saw next before Clear and finished copying
+	// afterwards. It must not retry its store on the discarded target.
+	if got := m.helpResizeInto(old, next); got != m.table.Load() || got == next {
+		t.Fatal("copy returned the table discarded by Clear")
 	}
 }
