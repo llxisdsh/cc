@@ -110,8 +110,8 @@ func main() {
         }
     })
 
-    // 6. Map.Rebuild waits for in-flight writers before running the batch.
-    // Readers can observe each update while other writers wait.
+    // 6. Rebuild blocks new writers while running a batch of updates.
+    // Readers can observe each update during the rebuild.
     m.Rebuild(func(r *cc.MapRebuild[string, int]) {
         r.Store("new", 1)
         r.Delete("old")

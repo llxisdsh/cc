@@ -393,8 +393,6 @@ slowPath:
 		lastB = (*bucket)(lastB.next)
 	}
 
-	// Count both insert paths before unlocking. Once Rebuild drains this
-	// root, its callback must see the new entry reflected in Size.
 	if emptyB == nil {
 		// No empty slot found, create new bucket and insert
 		storePtr(&lastB.next, unsafe.Pointer(&bucket{
@@ -403,7 +401,6 @@ slowPath:
 				newEntry,
 			},
 		}))
-		localSize := int(table.size.Add(0, 1))
 		if lastB == root {
 			root.UnlockWithMeta(loadUint64Fast(&lastB.meta) | opNextMask)
 		} else {
@@ -412,6 +409,7 @@ slowPath:
 		}
 
 		// Check if the table needs to grow
+		localSize := int(table.size.Add(0, 1))
 		if localSize >= table.stripeCap {
 			if loadPtr(&m.rs) == nil {
 				if int(table.size.Value(0)) >= table.growCap {
@@ -429,13 +427,13 @@ slowPath:
 	// still nil
 	storePtr(emptyB.At(emptyI), newEntry)
 	newMeta := setByte(emptyM, h2v, emptyI)
-	table.size.Add(0, 1)
 	if emptyB == root {
 		root.UnlockWithMeta(newMeta)
 	} else {
 		storeUint64(&emptyB.meta, newMeta)
 		root.Unlock()
 	}
+	table.size.Add(0, 1)
 }
 
 // LoadOrStore retrieves an existing value or stores a new one if the key
@@ -785,8 +783,6 @@ findLoop:
 		retV = it.entry.val
 	}
 
-	// As in Store, apply size deltas under the root lock. Check for resize
-	// after unlocking because a copier may need to lock this root again.
 	switch it.op {
 	case updateOp:
 		// Update
@@ -809,7 +805,6 @@ findLoop:
 					newEntry,
 				},
 			}))
-			localSize := int(table.size.Add(0, 1))
 			if lastB == root {
 				root.UnlockWithMeta(meta | opNextMask)
 			} else {
@@ -817,6 +812,7 @@ findLoop:
 				root.Unlock()
 			}
 
+			localSize := int(table.size.Add(0, 1))
 			// Check if the table needs to grow
 			if localSize >= table.stripeCap {
 				if loadPtr(&m.rs) == nil {
@@ -830,13 +826,13 @@ findLoop:
 		// Insert into empty slot
 		storePtr(emptyB.At(emptyI), newEntry)
 		newMeta := setByte(emptyM, h2v, emptyI)
-		table.size.Add(0, 1)
 		if emptyB == root {
 			root.UnlockWithMeta(newMeta)
 		} else {
 			storeUint64(&emptyB.meta, newMeta)
 			root.Unlock()
 		}
+		table.size.Add(0, 1)
 		return retV, it.loaded
 	case deleteOp:
 		if !it.loaded {
@@ -847,7 +843,6 @@ findLoop:
 		// Delete
 		storePtr(lastB.At(j), nil)
 		newMeta := setByte(lastB.trimSpare(meta), h2Empty, j)
-		table.size.Add(0, ^uintptr(0))
 		if lastB == root {
 			root.UnlockWithMeta(newMeta)
 		} else {
@@ -857,6 +852,7 @@ findLoop:
 			}
 			root.Unlock()
 		}
+		table.size.Add(0, ^uintptr(0))
 
 		// Check if table shrinking is needed
 		if m.shrinkOn {
@@ -1265,11 +1261,9 @@ func (m *Map[K, V]) CloneTo(clone *Map[K, V]) {
 }
 
 // Rebuild performs a map rebuild operation with the given function.
-// Before running fn, Rebuild scans the root buckets and waits for in-flight
-// writers. Setup is O(number of root buckets), even for an empty callback.
-// Other writers wait until fn returns. Readers can observe intermediate updates.
-// The V6-backed FlatMap lets in-flight writers finish on their captured table
-// as described in [V6Map.Rebuild].
+// New public writers wait while the rebuild is active; concurrent readers are
+// allowed and can observe intermediate updates. Writers that already passed
+// the rebuild check under a bucket lock may finish concurrently.
 //
 // Parameters:
 //   - fn: The function to execute during rebuild.
@@ -1282,19 +1276,7 @@ func (m *Map[K, V]) CloneTo(clone *Map[K, V]) {
 //   - fn must return normally. An escaping panic leaves the rebuild active;
 //     recovery outside Rebuild does not release it or roll back changes.
 func (m *Map[K, V]) Rebuild(fn func(m *MapRebuild[K, V])) {
-	m.rebuild(mapRebuildBlockWritersHint, func(r *MapRebuild[K, V]) {
-		// New writers check rs under their root lock. Drain writers that
-		// passed that check before rs was installed, including their counts.
-		table := (*mapTable)(loadPtr(&m.table))
-		for i := uintptr(0); i <= table.mask; i++ {
-			b := table.buckets.At(i)
-			if atomic.LoadUint64(&b.meta)&opLockMask != 0 {
-				b.Lock()
-				b.Unlock() //nolint:staticcheck // Acquiring the lock waits for the in-flight writer.
-			}
-		}
-		fn(r)
-	})
+	m.rebuild(mapRebuildBlockWritersHint, fn)
 }
 
 // rebuild reorganizes the map. Only these hints are supported:

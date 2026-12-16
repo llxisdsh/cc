@@ -7493,34 +7493,35 @@ func TestMapComputeRangeWaitsForRebuildOnEmptyTable(t *testing.T) {
 	}
 }
 
-func TestMapRebuildWaitsForInFlightCompute(t *testing.T) {
-	var m Map[int, int]
-	entered, resume := make(chan struct{}), make(chan struct{})
-	go m.Compute(0, func(e *MapEntry[int, int]) {
-		close(entered)
-		<-resume
-		e.Update(42)
-	})
-	<-entered
-	done := make(chan struct{})
+func TestMapRebuildAllowsInFlightCompute(t *testing.T) {
+	m := NewMap[int, int](WithKeyHasher(func(k int, _ uintptr) uintptr {
+		return uintptr(k) << 7
+	}))
+	entered, resume, computeDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
-		m.Rebuild(func(r *MapRebuild[int, int]) {
-			if v, ok := r.Load(0); !ok || v != 42 || r.Size() != 1 {
-				t.Errorf("Rebuild saw the unfinished write: Load=(%d, %v), Size=%d", v, ok, r.Size())
-			}
+		m.Compute(0, func(e *MapEntry[int, int]) {
+			close(entered)
+			<-resume
+			e.Update(42)
 		})
-		close(done)
+		close(computeDone)
 	}()
-	waitForCondition(t, func() bool {
-		select {
-		case <-done:
-			return true
-		default:
-			return loadPtr(&m.rs) != nil
-		}
+	<-entered
+	// Rebuild starts without waiting on an in-flight writer in another bucket.
+	m.Rebuild(func(r *MapRebuild[int, int]) {
+		r.Store(1, 99)
 	})
 	close(resume)
-	<-done
+	<-computeDone
+	if v, ok := m.Load(0); !ok || v != 42 {
+		t.Fatalf("Load(0)=(%d, %v), want (42, true)", v, ok)
+	}
+	if v, ok := m.Load(1); !ok || v != 99 {
+		t.Fatalf("Load(1)=(%d, %v), want (99, true)", v, ok)
+	}
+	if got := m.Size(); got != 2 {
+		t.Fatalf("Size=%d, want 2", got)
+	}
 }
 
 func TestMap_Rebuild_ZeroValue(t *testing.T) {

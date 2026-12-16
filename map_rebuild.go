@@ -140,9 +140,8 @@ func (m *MapRebuild[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 	return m.ComputeRange
 }
 
-// Size sums the striped counters. Map drains earlier writers before the
-// callback starts. On a V6-backed FlatMap an earlier writer may still
-// finish and change the count during the callback.
+// Size sums the striped counters. Earlier writers that started before the
+// rebuild state was installed may still finish and update the count.
 func (m *MapRebuild[K, V]) Size() int {
 	if m.m != nil {
 		return m.m.Size()
