@@ -267,40 +267,39 @@ func (m *Map[K, V]) Store(key K, value V) {
 	root := table.buckets.At(idx)
 
 	// Fast path: a safely comparable, unchanged value needs no write.
-	if !m.canDedup {
-		goto slowPath
-	}
-	for b := root; ; b = (*bucket)(loadPtr(&b.next)) {
-		meta := loadUint64(&b.meta)
-		for marked := markZeroBytes(meta ^ h2w); marked != 0; marked &= marked - 1 {
-			j := firstMarkedByteIndex(marked)
-			if ePtr := loadPtr(b.At(j)); ePtr != nil {
-				if cacheHash[K]() {
-					e := (*entryWithHash[K, V])(ePtr)
-					if e.hash == hash && e.key == key {
-						if m.valEqual(
-							noescape(unsafe.Pointer(&e.val)),
-							noescape(unsafe.Pointer(&value)),
-						) {
-							return
+	if m.canDedup {
+		for b := root; ; b = (*bucket)(loadPtr(&b.next)) {
+			meta := loadUint64(&b.meta)
+			for marked := markZeroBytes(meta ^ h2w); marked != 0; marked &= marked - 1 {
+				j := firstMarkedByteIndex(marked)
+				if ePtr := loadPtr(b.At(j)); ePtr != nil {
+					if cacheHash[K]() {
+						e := (*entryWithHash[K, V])(ePtr)
+						if e.hash == hash && e.key == key {
+							if m.valEqual(
+								noescape(unsafe.Pointer(&e.val)),
+								noescape(unsafe.Pointer(&value)),
+							) {
+								return
+							}
+							goto slowPath
 						}
-						goto slowPath
-					}
-				} else {
-					if (*entryNoHash[K, V])(ePtr).key == key {
-						if m.valEqual(
-							noescape(unsafe.Pointer(&(*entryNoHash[K, V])(ePtr).val)),
-							noescape(unsafe.Pointer(&value)),
-						) {
-							return
+					} else {
+						if (*entryNoHash[K, V])(ePtr).key == key {
+							if m.valEqual(
+								noescape(unsafe.Pointer(&(*entryNoHash[K, V])(ePtr).val)),
+								noescape(unsafe.Pointer(&value)),
+							) {
+								return
+							}
+							goto slowPath
 						}
-						goto slowPath
 					}
 				}
 			}
-		}
-		if meta&opNextMask == 0 {
-			break
+			if meta&opNextMask == 0 {
+				break
+			}
 		}
 	}
 
@@ -506,8 +505,13 @@ func (m *Map[K, V]) CompareAndSwap(key K, old V, new V) (swapped bool) {
 	if table == nil {
 		return false
 	}
-	if m.valEqual == nil {
-		panicMapCompareAndSwapValueNotComparable()
+	if !m.canDedup {
+		if m.valEqual == nil {
+			panicMapCompareAndSwapValueNotComparable()
+		}
+		// Validate old before acquiring a root bucket lock so an uncomparable
+		// dynamic interface value panics without leaving the bucket locked.
+		_ = m.valEqual(noescape(unsafe.Pointer(&old)), noescape(unsafe.Pointer(&old)))
 	}
 	fn := func(e *MapEntry[K, V]) {
 		if e.Loaded() {
@@ -531,8 +535,13 @@ func (m *Map[K, V]) CompareAndDelete(key K, old V) (deleted bool) {
 	if table == nil {
 		return false
 	}
-	if m.valEqual == nil {
-		panicMapCompareAndDeleteValueNotComparable()
+	if !m.canDedup {
+		if m.valEqual == nil {
+			panicMapCompareAndDeleteValueNotComparable()
+		}
+		// Validate old before acquiring a root bucket lock so an uncomparable
+		// dynamic interface value panics without leaving the bucket locked.
+		_ = m.valEqual(noescape(unsafe.Pointer(&old)), noescape(unsafe.Pointer(&old)))
 	}
 	fn := func(e *MapEntry[K, V]) {
 		if e.Loaded() {

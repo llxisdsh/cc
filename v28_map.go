@@ -262,8 +262,11 @@ func (m *V28Map[K, V]) CompareAndSwap(key K, old V, new V) bool {
 	if table == nil {
 		return false
 	}
-	if m.valEqual == nil {
-		panicV28ValueNotComparable()
+	if !m.canDedup {
+		if m.valEqual == nil {
+			panicV28ValueNotComparable()
+		}
+		_ = m.valEqual(noescape(unsafe.Pointer(&old)), noescape(unsafe.Pointer(&old)))
 	}
 	var hash uintptr
 	if m.intKey {
@@ -296,8 +299,11 @@ func (m *V28Map[K, V]) CompareAndDelete(key K, old V) bool {
 	if table == nil {
 		return false
 	}
-	if m.valEqual == nil {
-		panicV28ValueNotComparable()
+	if !m.canDedup {
+		if m.valEqual == nil {
+			panicV28ValueNotComparable()
+		}
+		_ = m.valEqual(noescape(unsafe.Pointer(&old)), noescape(unsafe.Pointer(&old)))
 	}
 	var hash uintptr
 	if m.intKey {

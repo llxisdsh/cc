@@ -3208,6 +3208,99 @@ func testInterfaceValueWrites[V any](t *testing.T, a, b V) {
 	}
 }
 
+type interfaceComparableMap[V any] interface {
+	Store(int, V)
+	Load(int) (V, bool)
+	CompareAndSwap(int, V, V) bool
+	CompareAndDelete(int, V) bool
+}
+
+func TestMapCompareWithInterfaceValues(t *testing.T) {
+	testCompareInterfaceValues[any](t, NewMap[int, any](), 1, 2, []int{1}, []int{2})
+	type record struct{ Fields [1]any }
+	testCompareInterfaceValues(
+		t,
+		NewMap[int, record](),
+		record{[1]any{1}},
+		record{[1]any{2}},
+		record{[1]any{[]int{1}}},
+		record{[1]any{[]int{2}}},
+	)
+	testCompareCustomEqualOnce(t, func(opts ...func(*MapConfig)) interfaceComparableMap[any] {
+		return NewMap[int, any](opts...)
+	})
+}
+
+func testCompareInterfaceValues[V any](t *testing.T, m interfaceComparableMap[V], compA, compB, uncompA, uncompB V) {
+	t.Helper()
+	assertPanics := func(op string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s did not panic for uncomparable dynamic value", op)
+			}
+		}()
+		fn()
+	}
+
+	// Dynamic type switching: stored uncomparable value vs comparable old must return false without panicking.
+	m.Store(1, uncompA)
+	if m.CompareAndSwap(1, compA, compB) {
+		t.Fatal("CompareAndSwap unexpectedly matched different dynamic type")
+	}
+	if m.CompareAndDelete(1, compA) {
+		t.Fatal("CompareAndDelete unexpectedly matched different dynamic type")
+	}
+
+	// Uncomparable old must panic before acquiring bucket locks so recovery does not deadlock the bucket.
+	assertPanics("CompareAndSwap", func() {
+		m.CompareAndSwap(1, uncompA, uncompB)
+	})
+	assertPanics("CompareAndDelete", func() {
+		m.CompareAndDelete(1, uncompA)
+	})
+	// Missing key with uncomparable old also fails fast consistently.
+	assertPanics("CompareAndSwap(missing)", func() {
+		m.CompareAndSwap(999, uncompA, uncompB)
+	})
+	assertPanics("CompareAndDelete(missing)", func() {
+		m.CompareAndDelete(999, uncompA)
+	})
+
+	// Bucket must remain unlocked and usable for comparable dynamic values after recovery.
+	m.Store(1, compA)
+	if !m.CompareAndSwap(1, compA, compB) {
+		t.Fatal("CompareAndSwap failed after recovered panic")
+	}
+	if v, ok := m.Load(1); !ok || !reflect.DeepEqual(v, compB) {
+		t.Fatalf("Load=(%v, %v), want (%v, true)", v, ok, compB)
+	}
+	if !m.CompareAndDelete(1, compB) {
+		t.Fatal("CompareAndDelete failed after recovered panic")
+	}
+	if _, ok := m.Load(1); ok {
+		t.Fatal("key still present after CompareAndDelete")
+	}
+}
+
+func testCompareCustomEqualOnce(t *testing.T, newMap func(...func(*MapConfig)) interfaceComparableMap[any]) {
+	t.Helper()
+	var calls int
+	m := newMap(WithValueEqual(func(a, b any) bool {
+		calls++
+		return reflect.DeepEqual(a, b)
+	}))
+	m.Store(1, []int{1})
+	calls = 0
+	if !m.CompareAndSwap(1, []int{1}, []int{2}) || calls != 1 {
+		t.Fatalf("CompareAndSwap calls=%d, want 1", calls)
+	}
+	calls = 0
+	if !m.CompareAndDelete(1, []int{2}) || calls != 1 {
+		t.Fatalf("CompareAndDelete calls=%d, want 1", calls)
+	}
+}
+
 func TestMapStore_NilValue(t *testing.T) {
 	m := NewMap[string, *struct{}]()
 	m.Store("foo", nil)

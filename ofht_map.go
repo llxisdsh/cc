@@ -394,6 +394,12 @@ func (m *OFHTMap[K, V]) CompareAndSwap(key K, old V, new V) bool {
 	if table == nil {
 		return false
 	}
+	if !m.canDedup {
+		if m.valEqual == nil {
+			panicOFHTValueNotComparable()
+		}
+		_ = m.valEqual(noescape(unsafe.Pointer(&old)), noescape(unsafe.Pointer(&old)))
+	}
 	// Inline hashKey()
 	var h uint32
 	if ofhtEnableIntKey && m.intKey {
@@ -428,6 +434,12 @@ func (m *OFHTMap[K, V]) CompareAndDelete(key K, old V) bool {
 	table := m.table.Load()
 	if table == nil {
 		return false
+	}
+	if !m.canDedup {
+		if m.valEqual == nil {
+			panicOFHTValueNotComparable()
+		}
+		_ = m.valEqual(noescape(unsafe.Pointer(&old)), noescape(unsafe.Pointer(&old)))
 	}
 	// Inline hashKey()
 	var h uint32
@@ -780,9 +792,6 @@ func (m *OFHTMap[K, V]) compareAndSwapIn(
 			if k != *key {
 				continue
 			}
-			if m.valEqual == nil {
-				panicOFHTValueNotComparable()
-			}
 			if !m.valEqual(noescape(unsafe.Pointer(&v)), noescape(unsafe.Pointer(old))) {
 				return ofhtStoreOK, false
 			}
@@ -836,9 +845,6 @@ func (m *OFHTMap[K, V]) compareAndDeleteIn(
 			}
 			if k != *key {
 				continue
-			}
-			if m.valEqual == nil {
-				panicOFHTValueNotComparable()
 			}
 			if !m.valEqual(noescape(unsafe.Pointer(&v)), noescape(unsafe.Pointer(old))) {
 				return ofhtStoreOK, false

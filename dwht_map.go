@@ -432,6 +432,12 @@ func (m *DWHTMap[K, V]) CompareAndSwap(key K, old V, new V) bool {
 	if table == nil {
 		return false
 	}
+	if !m.canDedup {
+		if m.valEqual == nil {
+			panicDWHTValueNotComparable()
+		}
+		_ = m.valEqual(noescape(unsafe.Pointer(&old)), noescape(unsafe.Pointer(&old)))
+	}
 	// Inline hashKey()
 	var h uint32
 	if dwhtEnableIntKey && m.intKey {
@@ -465,6 +471,12 @@ func (m *DWHTMap[K, V]) CompareAndDelete(key K, old V) bool {
 	table := m.table.Load()
 	if table == nil {
 		return false
+	}
+	if !m.canDedup {
+		if m.valEqual == nil {
+			panicDWHTValueNotComparable()
+		}
+		_ = m.valEqual(noescape(unsafe.Pointer(&old)), noescape(unsafe.Pointer(&old)))
 	}
 	// Inline hashKey()
 	var h uint32
@@ -827,9 +839,6 @@ func (m *DWHTMap[K, V]) compareAndSwapIn(
 			if e.key != *key {
 				continue
 			}
-			if m.valEqual == nil {
-				panicDWHTValueNotComparable()
-			}
 			if !m.valEqual(noescape(unsafe.Pointer(&e.val)), noescape(unsafe.Pointer(old))) {
 				return dwhtStoreOK, false
 			}
@@ -877,9 +886,6 @@ func (m *DWHTMap[K, V]) compareAndDeleteIn(
 			e := (*dwhtEntry[K, V])(entry)
 			if e.key != *key {
 				continue
-			}
-			if m.valEqual == nil {
-				panicDWHTValueNotComparable()
 			}
 			if !m.valEqual(noescape(unsafe.Pointer(&e.val)), noescape(unsafe.Pointer(old))) {
 				return dwhtStoreOK, false

@@ -602,3 +602,19 @@ func TestOFHTMapClearWinsDuringCopy(t *testing.T) {
 		t.Fatal("copy returned the table discarded by Clear")
 	}
 }
+
+func TestOFHTMapCompareWithInterfaceValues(t *testing.T) {
+	testCompareInterfaceValues[any](t, NewOFHTMap[int, any](), 1, 2, []int{1}, []int{2})
+	type record struct{ Fields [1]any }
+	testCompareInterfaceValues(
+		t,
+		NewOFHTMap[int, record](),
+		record{[1]any{1}},
+		record{[1]any{2}},
+		record{[1]any{[]int{1}}},
+		record{[1]any{[]int{2}}},
+	)
+	testCompareCustomEqualOnce(t, func(opts ...func(*MapConfig)) interfaceComparableMap[any] {
+		return NewOFHTMap[int, any](opts...)
+	})
+}

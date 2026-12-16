@@ -355,8 +355,13 @@ func (m *V6Map[K, V]) CompareAndSwap(key K, old V, new V) (swapped bool) {
 	if m.table.Load() == nil {
 		return false
 	}
-	if m.valEqual == nil {
-		panicV6ValueNotComparable()
+	if !m.canDedup {
+		if m.valEqual == nil {
+			panicV6ValueNotComparable()
+		}
+		// Validate old before acquiring the bucket write window so an
+		// uncomparable dynamic interface value panics without leaving it locked.
+		_ = m.valEqual(noescape(unsafe.Pointer(&old)), noescape(unsafe.Pointer(&old)))
 	}
 	fn := func(e *MapEntry[K, V]) {
 		if e.Loaded() {
@@ -379,8 +384,13 @@ func (m *V6Map[K, V]) CompareAndDelete(key K, old V) (deleted bool) {
 	if m.table.Load() == nil {
 		return false
 	}
-	if m.valEqual == nil {
-		panicV6ValueNotComparable()
+	if !m.canDedup {
+		if m.valEqual == nil {
+			panicV6ValueNotComparable()
+		}
+		// Validate old before acquiring the bucket write window so an
+		// uncomparable dynamic interface value panics without leaving it locked.
+		_ = m.valEqual(noescape(unsafe.Pointer(&old)), noescape(unsafe.Pointer(&old)))
 	}
 	fn := func(e *MapEntry[K, V]) {
 		if e.Loaded() {

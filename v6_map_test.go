@@ -1565,3 +1565,19 @@ func checkProbeCompaction(
 		}
 	})
 }
+
+func TestV6MapCompareWithInterfaceValues(t *testing.T) {
+	testCompareInterfaceValues[any](t, NewV6Map[int, any](), 1, 2, []int{1}, []int{2})
+	type record struct{ Fields [1]any }
+	testCompareInterfaceValues(
+		t,
+		NewV6Map[int, record](),
+		record{[1]any{1}},
+		record{[1]any{2}},
+		record{[1]any{[]int{1}}},
+		record{[1]any{[]int{2}}},
+	)
+	testCompareCustomEqualOnce(t, func(opts ...func(*MapConfig)) interfaceComparableMap[any] {
+		return NewV6Map[int, any](opts...)
+	})
+}

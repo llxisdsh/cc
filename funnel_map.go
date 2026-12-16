@@ -417,8 +417,13 @@ func (m *FunnelMap[K, V]) CompareAndSwap(key K, old V, new V) (swapped bool) {
 	if table == nil {
 		return false
 	}
-	if m.valEqual == nil {
-		panicFunnelMapCompareAndSwapValueNotComparable()
+	if !m.canDedup {
+		if m.valEqual == nil {
+			panicFunnelMapCompareAndSwapValueNotComparable()
+		}
+		// Validate old before acquiring a root bucket lock so an uncomparable
+		// dynamic interface value panics without leaving the bucket locked.
+		_ = m.valEqual(noescape(unsafe.Pointer(&old)), noescape(unsafe.Pointer(&old)))
 	}
 	fn := func(e *MapEntry[K, V]) {
 		if e.Loaded() {
@@ -442,8 +447,13 @@ func (m *FunnelMap[K, V]) CompareAndDelete(key K, old V) (deleted bool) {
 	if table == nil {
 		return false
 	}
-	if m.valEqual == nil {
-		panicFunnelMapCompareAndDeleteValueNotComparable()
+	if !m.canDedup {
+		if m.valEqual == nil {
+			panicFunnelMapCompareAndDeleteValueNotComparable()
+		}
+		// Validate old before acquiring a root bucket lock so an uncomparable
+		// dynamic interface value panics without leaving the bucket locked.
+		_ = m.valEqual(noescape(unsafe.Pointer(&old)), noescape(unsafe.Pointer(&old)))
 	}
 	fn := func(e *MapEntry[K, V]) {
 		if e.Loaded() {
