@@ -3172,6 +3172,304 @@ func TestMapComputeRangeWithEmptyRoots(t *testing.T) {
 	}
 }
 
+// The callback holds a root lock, so the resize cannot finish copying yet.
+func startMapRangeResize[K comparable](t *testing.T, m *Map[K, int], resize func()) <-chan struct{} {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		resize()
+		close(done)
+	}()
+	waitForCondition(t, func() bool {
+		rs := (*rebuildState)(loadPtr(&m.rs))
+		return rs != nil && loadPtr(&rs.newTable) != nil
+	})
+	return done
+}
+
+func TestMapComputeRangeResizeProcessesRemainingRootsOnce(t *testing.T) {
+	testMapComputeRangeResize(t, false)
+}
+
+func TestMapComputeRangeShrinkProcessesRemainingRootsOnce(t *testing.T) {
+	testMapComputeRangeResize(t, true)
+}
+
+func testMapComputeRangeResize(t *testing.T, shrink bool) {
+	t.Helper()
+	const n = 256
+	m := NewMap[int, int](WithCapacity(1024), WithKeyHasher(func(k int, _ uintptr) uintptr {
+		return uintptr(k+1) << h2Bits
+	}))
+	for k := range n {
+		m.Store(k, k)
+	}
+	resize := func() { m.Grow(4096) }
+	if shrink {
+		m.Grow(32768)
+		resize = m.Shrink
+	}
+
+	var done <-chan struct{}
+	var seen [n]int
+	m.ComputeRange(func(e *MapEntry[int, int]) bool {
+		seen[e.Key()]++
+		if done == nil {
+			done = startMapRangeResize(t, m, resize)
+		}
+		e.Update(e.Value() + 1)
+		return true
+	})
+	if done == nil {
+		t.Fatal("no callbacks")
+	}
+	<-done
+
+	for k := range n {
+		if seen[k] != 1 {
+			t.Fatalf("key %d visited %d times, want once", k, seen[k])
+		}
+		if v, ok := m.Load(k); !ok || v != k+1 {
+			t.Fatalf("Load(%d)=(%d, %v), want (%d, true)", k, v, ok, k+1)
+		}
+	}
+}
+
+func TestMapComputeRangeKeepsLaterGrow(t *testing.T) {
+	m := NewMap[int, int](WithAutoShrink(), WithKeyHasher(func(k int, _ uintptr) uintptr {
+		return uintptr(k) << h2Bits
+	}))
+	for k := range 4 {
+		m.Store(k, k)
+	}
+
+	var first, second <-chan struct{}
+	var seen []int
+	m.ComputeRange(func(e *MapEntry[int, int]) bool {
+		seen = append(seen, e.Key())
+		switch e.Key() {
+		case 0:
+			first = startMapRangeResize(t, m, func() { m.Grow(1024) })
+		case 1:
+			e.Delete()
+		case 2:
+			second = startMapRangeResize(t, m, func() { m.Grow(32768) })
+		}
+		return true
+	})
+	if !slices.Equal(seen, []int{0, 1, 2, 3}) {
+		t.Fatalf("unexpected visits %v", seen)
+	}
+	<-first
+	<-second
+	if s := m.stats(); s.TotalShrinks != 0 || s.RootBuckets < calcTableLen(32768) || s.Size != 3 {
+		t.Fatalf("earlier deletion affected later Grow: %+v", s)
+	}
+}
+
+func TestMapComputeRangeUsesLiveKey(t *testing.T) {
+	m := NewMap[float64, int]()
+	m.Store(0, 1)
+	old := (*mapTable)(m.table)
+	m.Grow(1024)
+	m.Store(math.Copysign(0, -1), 77)
+
+	m.computeRangeRemaining(old, 0, func(e *MapEntry[float64, int]) bool {
+		if !math.Signbit(e.Key()) || e.Value() != 77 {
+			t.Errorf("callback got (%v, %d), want (-0, 77)", e.Key(), e.Value())
+		}
+		e.Update(78)
+		return false
+	})
+	if m.Size() != 1 {
+		t.Fatalf("size = %d, want 1", m.Size())
+	}
+	m.Range(func(k float64, v int) bool {
+		if !math.Signbit(k) || v != 78 {
+			t.Errorf("stored (%v, %d), want (-0, 78)", k, v)
+		}
+		return true
+	})
+}
+
+func TestMapComputeRangeResumesAfterRebuild(t *testing.T) {
+	m := NewMap[int, int]()
+	next := int(entriesPerBucket)
+	m.Store(0, 0)
+	m.Store(next, 0)
+	entered, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		m.ComputeRange(func(e *MapEntry[int, int]) bool {
+			if e.Key() == 0 && e.Value() == 0 {
+				close(entered)
+				<-resume
+			}
+			e.Update(e.Value() + 1)
+			return true
+		})
+		close(done)
+	}()
+	<-entered
+	m.Rebuild(func(r *MapRebuild[int, int]) {
+		rs := (*rebuildState)(loadPtr(&m.rs))
+		close(resume)
+		waitForCondition(t, func() bool { return rs.latch.state.Load() >= latchOneWaiter })
+		r.Store(next, 41)
+	})
+	<-done
+	first, _ := m.Load(0)
+	second, _ := m.Load(next)
+	if first != 1 || second != 42 {
+		t.Fatalf("values after Rebuild = (%d, %d), want (1, 42)", first, second)
+	}
+}
+
+func TestMapComputeRangeResizeHandlesNaNKeys(t *testing.T) {
+	const n = 64
+	m := NewMap[float64, int]()
+	for i := range n {
+		m.Store(math.NaN(), i)
+	}
+
+	var resizeDone <-chan struct{}
+	calls := 0
+	m.ComputeRange(func(e *MapEntry[float64, int]) bool {
+		calls++
+		e.Delete()
+		if calls == 1 {
+			resizeDone = startMapRangeResize(t, m, func() { m.Grow(1024) })
+		}
+		return true
+	})
+	<-resizeDone
+
+	if calls != n {
+		t.Fatalf("ComputeRange calls=%d, want %d", calls, n)
+	}
+	if got := m.Size(); got != 0 {
+		t.Fatalf("Size=%d, want 0", got)
+	}
+}
+
+func TestMapComputeRangeNaNAfterShrinkAndGrow(t *testing.T) {
+	const n = int(entriesPerBucket*2 + 1)
+	index := uintptr(minTableLen + 3)
+	m := NewMap[float64, int](WithKeyHasher(func(float64, uintptr) uintptr {
+		return index << h2Bits
+	}))
+	m.Grow(1024)
+	for i := range n {
+		m.Store(math.NaN(), i)
+	}
+	old := (*mapTable)(m.table)
+	m.Shrink()
+	index += minTableLen // Only the low bits survive a shrink and a new NaN hash.
+	m.Grow(2048)
+
+	seen := make([]bool, n)
+	m.computeRangeRemaining(old, 0, func(e *MapEntry[float64, int]) bool {
+		if seen[e.Value()] {
+			t.Errorf("repeated NaN value %d", e.Value())
+		}
+		seen[e.Value()] = true
+		e.Delete()
+		return true
+	})
+	if slices.Contains(seen, false) || m.Size() != 0 {
+		t.Fatalf("seen %v, size %d", seen, m.Size())
+	}
+	checkMapOverflowCount(t, m.stats(), 0, 2)
+}
+
+func TestMapComputeRangeResizeSkipsDeletedAndCleared(t *testing.T) {
+	t.Run("stringKeysHalfDeleted", func(t *testing.T) {
+		const n = 256
+		m := NewMap[string, int](WithCapacity(2048), WithKeyHasher(func(k string, _ uintptr) uintptr {
+			id, _ := strconv.Atoi(k[1:])
+			return uintptr(id+1) << h2Bits
+		}))
+		for k := range n {
+			m.Store("k"+strconv.Itoa(k), k)
+		}
+
+		seen := make(map[string]int, n)
+		firstKey := ""
+		m.ComputeRange(func(e *MapEntry[string, int]) bool {
+			seen[e.Key()]++
+			if firstKey == "" {
+				firstKey = e.Key()
+				done := make(chan struct{})
+				go func() {
+					m.Clear()
+					for k := range n {
+						if k%2 == 1 {
+							m.Store("k"+strconv.Itoa(k), k)
+						}
+					}
+					close(done)
+				}()
+				<-done
+			}
+			e.Update(e.Value() + 1)
+			return true
+		})
+
+		for k := range n {
+			key := "k" + strconv.Itoa(k)
+			if key == firstKey {
+				if seen[key] != 1 {
+					t.Fatalf("first key %s visited %d times, want 1", key, seen[key])
+				}
+				continue
+			}
+			if k%2 == 0 {
+				if seen[key] != 0 {
+					t.Fatalf("deleted key %s visited %d times, want 0", key, seen[key])
+				}
+				continue
+			}
+			if seen[key] != 1 {
+				t.Fatalf("surviving key %s visited %d times, want 1", key, seen[key])
+			}
+			if v, ok := m.Load(key); !ok || v != k+1 {
+				t.Fatalf("Load(%s)=(%d, %v), want (%d, true)", key, v, ok, k+1)
+			}
+		}
+	})
+
+	t.Run("earlyStopWithAutoShrink", func(t *testing.T) {
+		const n = 64
+		m := NewMap[int, int](WithAutoShrink(), WithKeyHasher(func(k int, _ uintptr) uintptr {
+			return uintptr(k+1) << h2Bits
+		}))
+		m.Grow(4096)
+		for k := range n {
+			m.Store(k, k)
+		}
+		grownRoots := (*mapTable)(loadPtr(&m.table)).mask + 1
+
+		var resizeDone <-chan struct{}
+		calls := 0
+		m.ComputeRange(func(e *MapEntry[int, int]) bool {
+			calls++
+			if calls == 1 {
+				resizeDone = startMapRangeResize(t, m, func() { m.Grow(8192) })
+				return true
+			}
+			e.Delete()
+			return calls < 5
+		})
+		<-resizeDone
+
+		if calls != 5 {
+			t.Fatalf("ComputeRange calls=%d, want 5", calls)
+		}
+		if got := (*mapTable)(loadPtr(&m.table)).mask + 1; got >= grownRoots {
+			t.Fatalf("expected auto-shrink after early stop in remaining roots, got roots=%d (grown=%d)", got, grownRoots)
+		}
+	})
+}
+
 func TestMapOrdinaryWritesWithInterfaceValues(t *testing.T) {
 	testInterfaceValueWrites[any](t, []int{1}, []int{2})
 	type record struct{ Fields [1]any }

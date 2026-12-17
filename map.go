@@ -986,14 +986,14 @@ func (m *Map[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 //
 // Concurrency & consistency:
 //   - Allows concurrent writers during iteration.
-//   - Uses per-bucket locking: holds the root-bucket lock while processing
-//     its bucket chain to coordinate with writers and resize operations.
-//   - Cooperates with concurrent grow/shrink; if a resize is detected, it
-//     helps complete copying and restarts. A key may be visited again.
+//   - Holds the current root-bucket lock during each callback and its update.
+//   - After a resize or [Map.Rebuild], continues from the first unvisited
+//     root. A table change does not repeat callbacks for earlier roots.
 //   - Provides weakly consistent iteration: entries may be updated, added,
-//     or removed concurrently, and may or may not be observed.
-//   - With [WithAutoShrink], deletions may trigger one shrink after the scan
-//     releases its locks. [MapRebuild.ComputeRange] skips this step.
+//     or removed concurrently, and may or may not be observed. A NaN
+//     entry replaced after migration may be skipped.
+//   - With [WithAutoShrink], deletions on the current table may trigger one
+//     shrink after the scan. [MapRebuild.ComputeRange] skips this step.
 //
 // Parameters:
 //   - yield: user function applied to each key-value pair.
@@ -1004,7 +1004,6 @@ func (m *Map[K, V]) ComputeRange(yield func(e *MapEntry[K, V]) bool) {
 }
 
 func (m *Map[K, V]) computeRange(yield func(e *MapEntry[K, V]) bool, ignoreRebuildState bool) {
-restart:
 	table := (*mapTable)(loadPtr(&m.table))
 	if table == nil {
 		return
@@ -1012,14 +1011,12 @@ restart:
 	it := MapEntry[K, V]{
 		loaded: true,
 	}
-	// Reset on restart so old deletes cannot undo a concurrent Grow.
 	// Local atomic uint32 avoids carrying a loop flag in a register across yield:
 	// 0 = disabled, 1 = armed (auto-shrink on), 2 = deleted.
-	var initShrink uint32
+	var shrinkState uint32
 	if m.shrinkOn {
-		initShrink = 1
+		shrinkState = 1
 	}
-	shrinkState := initShrink
 
 scan:
 	for i := range table.mask + 1 {
@@ -1030,6 +1027,7 @@ scan:
 			loadPtr(&m.rs) == nil && loadPtr(&m.table) == unsafe.Pointer(table)) {
 			continue
 		}
+	retry:
 		root.Lock()
 
 		if !ignoreRebuildState {
@@ -1039,12 +1037,13 @@ scan:
 					if loadPtr(&rs.newTable) != nil {
 						root.Unlock()
 						m.helpCopyAndWait(rs)
-						goto restart
+						m.computeRangeRemaining(table, i, yield)
+						return
 					}
 				case mapRebuildBlockWritersHint:
 					root.Unlock()
 					rs.latch.Wait()
-					goto restart
+					goto retry
 				default:
 					// mapRebuildAllowWritersHint: allow concurrent writers
 				}
@@ -1052,7 +1051,8 @@ scan:
 
 			if newTable := (*mapTable)(loadPtr(&m.table)); table != newTable {
 				root.Unlock()
-				goto restart
+				m.computeRangeRemaining(table, i, yield)
+				return
 			}
 		}
 
@@ -1121,12 +1121,213 @@ scan:
 	}
 }
 
+// Read candidates from the retired table as in Range. Only the live
+// entry, rechecked under its root lock, may be passed to yield.
+//
+//go:noinline
+func (m *Map[K, V]) computeRangeRemaining(
+	table *mapTable, start uintptr, yield func(*MapEntry[K, V]) bool,
+) {
+	var deletedFrom *mapTable
+scan:
+	for i := start; i <= table.mask; i++ {
+		for b := table.buckets.At(i); ; b = (*bucket)(loadPtr(&b.next)) {
+			meta := loadUint64(&b.meta)
+			if meta == metaEmpty {
+				break
+			}
+			// Release a replaced table without polling it for empty roots.
+			if deletedFrom != nil && loadPtr(&m.table) != unsafe.Pointer(deletedFrom) {
+				deletedFrom = nil
+			}
+			for marked := meta & metaMask; marked != 0; marked &= marked - 1 {
+				j := firstMarkedByteIndex(marked)
+				old := loadPtr(b.At(j))
+				if old == nil {
+					continue
+				}
+				// copyBucket preserves the fingerprint, including for NaNs.
+				tag := uint8(meta >> ((j & 7) << 3))
+				if !m.computeRangeRemainingEntry(old, i, tag, yield, &deletedFrom) {
+					break scan
+				}
+			}
+			if meta&opNextMask == 0 {
+				break
+			}
+		}
+	}
+	if deletedFrom != nil {
+		m.shrinkAfterRange(deletedFrom)
+	}
+}
+
+// NaN keys cannot be looked up by equality. Even across multiple resizes,
+// copyBucket preserves the low bits shared by every table down to minLen.
+func (t *mapTable) findRangePointer(old unsafe.Pointer, index, minLen uintptr, h2w uint64) *bucket {
+	for i := index & (minLen - 1); i <= t.mask; i += minLen {
+		root := t.buckets.At(i)
+		for b := root; ; b = (*bucket)(loadPtr(&b.next)) {
+			meta := loadUint64(&b.meta)
+			for marked := markZeroBytes(meta ^ h2w); marked != 0; marked &= marked - 1 {
+				if loadPtr(b.At(firstMarkedByteIndex(marked))) == old {
+					return root
+				}
+			}
+			if meta&opNextMask == 0 {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Map[K, V]) computeRangeRemainingEntry(
+	old unsafe.Pointer, index uintptr, tag uint8,
+	yield func(*MapEntry[K, V]) bool, deletedFrom **mapTable,
+) bool {
+	var key *K
+	var hash uintptr
+	if cacheHash[K]() {
+		e := (*entryWithHash[K, V])(old)
+		key, hash = &e.key, e.hash
+	} else {
+		key = &(*entryNoHash[K, V])(old).key
+	}
+	byPointer := *key != *key
+	switch {
+	case m.intKey:
+		hash = intHash[K](noescape(unsafe.Pointer(key)))
+		index = hash / entriesPerBucket
+	case !byPointer:
+		if !cacheHash[K]() {
+			hash = m.keyHash(noescape(unsafe.Pointer(key)), m.seed)
+		}
+		index = h1(hash)
+	}
+	h2w := broadcast(tag)
+retry:
+	table := (*mapTable)(loadPtr(&m.table))
+	var root *bucket
+	if byPointer {
+		root = table.findRangePointer(old, index, m.minLen, h2w)
+		if root == nil {
+			if loadPtr(&m.table) != unsafe.Pointer(table) {
+				goto retry
+			}
+			return true
+		}
+	} else {
+		root = table.buckets.At(index & table.mask)
+		// Avoid locking chains with no matching fingerprint after Clear or Delete.
+		for b := root; ; b = (*bucket)(loadPtr(&b.next)) {
+			meta := loadUint64(&b.meta)
+			if markZeroBytes(meta^h2w) != 0 {
+				break
+			}
+			if meta&opNextMask == 0 {
+				return true
+			}
+		}
+	}
+
+	root.Lock()
+	if rs := (*rebuildState)(loadPtr(&m.rs)); rs != nil {
+		switch rs.hint {
+		case mapGrowHint, mapShrinkHint:
+			if loadPtr(&rs.newTable) != nil {
+				root.Unlock()
+				m.helpCopyAndWait(rs)
+				goto retry
+			}
+		case mapRebuildBlockWritersHint:
+			root.Unlock()
+			rs.latch.Wait()
+			goto retry
+		}
+	}
+	if loadPtr(&m.table) != unsafe.Pointer(table) {
+		root.Unlock()
+		goto retry
+	}
+
+	var prev *bucket
+	for b := root; ; prev, b = b, (*bucket)(b.next) {
+		meta := loadUint64Fast(&b.meta)
+		// A matching tag has its high bit set, so the locked slot is occupied.
+		marked := markZeroBytes(meta ^ h2w)
+		for ; marked != 0; marked &= marked - 1 {
+			ptr := *b.At(firstMarkedByteIndex(marked))
+			// Pointer identity also matches NaNs, which never compare equal.
+			if ptr == old {
+				break
+			}
+			if cacheHash[K]() {
+				e := (*entryWithHash[K, V])(ptr)
+				if e.hash == hash && e.key == *key {
+					break
+				}
+			} else if (*entryNoHash[K, V])(ptr).key == *key {
+				break
+			}
+		}
+		if marked != 0 {
+			j := firstMarkedByteIndex(marked)
+			ptr := *b.At(j)
+			// Equal keys may have different representations, e.g. +0 and -0.
+			it := MapEntry[K, V]{loaded: true}
+			if cacheHash[K]() {
+				e := (*entryWithHash[K, V])(ptr)
+				it.entry.key, it.entry.val = e.key, e.val
+			} else {
+				it.entry = *(*entryNoHash[K, V])(ptr)
+			}
+			more := yield(noEscape(&it))
+			switch it.op {
+			case updateOp:
+				if cacheHash[K]() {
+					storePtr(b.At(j), unsafe.Pointer(&entryWithHash[K, V]{
+						hash: hash, key: it.entry.key, val: it.entry.val,
+					}))
+				} else {
+					updated := it.entry
+					storePtr(b.At(j), unsafe.Pointer(&updated))
+				}
+			case deleteOp:
+				if m.shrinkOn {
+					*deletedFrom = table
+				}
+				storePtr(b.At(j), nil)
+				meta = setByte(b.trimSpare(meta), h2Empty, j)
+				if b == root {
+					root.UnlockWithMeta(meta)
+				} else {
+					storeUint64(&b.meta, meta)
+					if mapPruneOverflowBuckets && meta&metaMask == 0 {
+						b.pruneEmpty(prev, meta)
+					}
+					root.Unlock()
+				}
+				table.size.Add(0, ^uintptr(0))
+				return more
+			}
+			root.Unlock()
+			return more
+		}
+		if meta&opNextMask == 0 {
+			break
+		}
+	}
+	root.Unlock()
+	return true
+}
+
 // Only shrink the scanned table. tryResize rechecks the table and load
 // after taking ownership, without retrying on a replacement table.
 //
 //go:noinline
 func (m *Map[K, V]) shrinkAfterRange(table *mapTable) {
-	if !m.shrinkOn || loadPtr(&m.rs) != nil {
+	if loadPtr(&m.rs) != nil || loadPtr(&m.table) != unsafe.Pointer(table) {
 		return
 	}
 	tableLen := table.mask + 1
@@ -1148,17 +1349,13 @@ func (m *Map[K, V]) Clear() {
 	})
 }
 
-// Grow increases the map's capacity by sizeAdd entries to accommodate future
-// growth. This pre-allocation avoids rehashing when adding new entries up to
-// the new capacity.
+// Grow preallocates space for sizeAdd additional entries based on the
+// current live count. It does nothing if sizeAdd is non-positive or the
+// table is already large enough.
 //
-// Parameters:
-//   - sizeAdd specifies the number of additional entries the map should be able
-//     to hold.
-//
-// Notes:
-//   - If the current remaining capacity already exceeds sizeAdd, no growth will
-//     be triggered.
+// Call Grow before a batch of inserts. It does not raise the minimum set
+// by [WithCapacity]. [Map.Shrink] or [WithAutoShrink] can reclaim
+// this space, including during the batch.
 func (m *Map[K, V]) Grow(sizeAdd int) {
 	if sizeAdd <= 0 {
 		return
@@ -1169,8 +1366,9 @@ func (m *Map[K, V]) Grow(sizeAdd int) {
 	m.doResize(mapGrowHint, sizeAdd)
 }
 
-// Shrink reduces the capacity to fit the current size,
-// always executes regardless of WithAutoShrink.
+// Shrink reduces the table to fit the current live entries, subject to
+// the minimum set by [WithCapacity]. It can reclaim space reserved by
+// [Map.Grow] and works whether or not [WithAutoShrink] is enabled.
 func (m *Map[K, V]) Shrink() {
 	table := (*mapTable)(loadPtr(&m.table))
 	if table == nil || table.mask+1 <= m.minLen {
