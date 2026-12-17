@@ -80,8 +80,8 @@ const (
 // V6 table counters. Occupied tracks physical lanes that are no longer Empty
 // (Full + Tombstone); Tombstones tracks lanes currently in Deleted state.
 const (
-	v6CntOccupied = iota
-	v6CntTombstones
+	v6CntOccupied   = probeOccupied
+	v6CntTombstones = probeTombstones
 )
 
 // V6 write/search status codes used by retrying public operations.
@@ -104,8 +104,8 @@ const (
 // [OFHTMap], V6 uses SeqLockSlot to keep key/value reads within the
 // version-checked window on weakly ordered architectures.
 //
-// With [WithAutoShrink], an insertion that triggers tombstone compaction
-// may also shrink a sparse table. Deletion alone does not resize it.
+// With [WithAutoShrink], deletions and insertion-triggered tombstone
+// compaction may shrink a sparse table.
 //
 // Integer keys use the fast integer hash path. Other comparable key shapes
 // keep Go's built-in hasher to preserve == semantics. Use [WithKeyHasherUnsafe]
@@ -574,6 +574,8 @@ func (m *V6Map[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 //   - Provides weakly consistent iteration: entries may be updated, added,
 //     or removed concurrently, may or may not be observed, and may be
 //     observed more than once after an iteration restart.
+//   - With [WithAutoShrink], deletions on the current table may trigger one
+//     shrink after the scan. [MapRebuild.ComputeRange] skips this step.
 func (m *V6Map[K, V]) ComputeRange(yield func(e *MapEntry[K, V]) bool) {
 	m.computeRange(yield, false)
 }
@@ -584,6 +586,8 @@ restart:
 	if table == nil {
 		return
 	}
+	// Only deletions on this table can trigger a shrink at the end.
+	deleted := false
 	it := MapEntry[K, V]{
 		loaded: true,
 	}
@@ -653,10 +657,14 @@ restart:
 		}
 		if tombstoneAdds != 0 {
 			table.size.Add(v6CntTombstones, tombstoneAdds)
+			deleted = true
 		}
 		if stop {
-			return
+			break
 		}
+	}
+	if deleted && m.shrinkOn && !ignoreRebuildState {
+		m.shrinkIfNeeded(table)
 	}
 }
 
@@ -1157,7 +1165,10 @@ func (m *V6Map[K, V]) deleteIn(
 				}
 				ctrl = v6SetTag(ctrl, lane, v6TagDeleted)
 				v6EndWriteModified(b, ctrl)
-				table.size.Add(v6CntTombstones, 1)
+				local := table.size.Add(v6CntTombstones, 1)
+				if m.shrinkOn && table.mask >= m.minLen && probeShrinkSample(local, &table.size) {
+					m.shrinkIfNeeded(table)
+				}
 				return v6OK, prev, true
 			}
 			match &= match - 1
@@ -1232,7 +1243,10 @@ func (m *V6Map[K, V]) computeIn(
 					}
 					ctrl = v6SetTag(ctrl, lane, v6TagDeleted)
 					v6EndWriteModified(b, ctrl)
-					table.size.Add(v6CntTombstones, 1)
+					local := table.size.Add(v6CntTombstones, 1)
+					if m.shrinkOn && table.mask >= m.minLen && probeShrinkSample(local, &table.size) {
+						m.shrinkIfNeeded(table)
+					}
 					return v6OK, ret, true, false
 				default:
 					v6EndWriteUnchanged(b, ctrl)
@@ -1318,6 +1332,20 @@ func (m *V6Map[K, V]) computeIn(
 	return v6Full, *new(V), false, false
 }
 
+func (m *V6Map[K, V]) shrinkIfNeeded(old *v6Table[K, V]) {
+	if m.rs.Load() != nil || m.table.Load() != old {
+		return
+	}
+	nextLen, empty := probeShrinkLen(old.mask+1, m.minLen, v6SlotsPerBucket, &old.size,
+		&old.allocating, v6CalcBucketLen, old.freezeAndCount)
+	if nextLen != 0 {
+		if !empty && nextLen < old.bucketLen() {
+			nextLen = bucketShrinkLen(old.bucketLen(), nextLen, unsafe.Sizeof(v6Bucket{}))
+		}
+		m.startResize(old, nextLen, empty)
+	}
+}
+
 func (m *V6Map[K, V]) resizeIfNeeded(table *v6Table[K, V]) {
 	if v6EnableStoreInGrow && table.allocating.Load() != 0 {
 		return
@@ -1330,20 +1358,14 @@ func (m *V6Map[K, V]) resizeIfNeeded(table *v6Table[K, V]) {
 	}
 }
 
-// Grow increases the map's capacity by sizeAdd entries to accommodate future
-// growth. This pre-allocation avoids rehashing when adding new entries up to
-// the new capacity.
+// Grow preallocates space for sizeAdd additional entries based on the
+// current live count. It does nothing if sizeAdd is non-positive or the
+// table is already large enough.
 //
-// Parameters:
-//   - sizeAdd specifies the number of additional entries the map should be able
-//     to hold.
-//
-// Notes:
-//   - If the current remaining capacity already exceeds sizeAdd, no growth will
-//     be triggered.
-//   - Sizing is based on live entries; tombstones still occupy physical slots
-//     until the next compaction, so a tombstone-heavy map may resize earlier
-//     than the pre-allocated capacity suggests.
+// Call Grow before a batch of inserts. It does not raise the minimum set
+// by [WithCapacity]. [V6Map.Shrink] or [WithAutoShrink] can reclaim
+// this space, including during the batch.
+// Tombstones can cause an earlier resize even after Grow.
 func (m *V6Map[K, V]) Grow(sizeAdd int) {
 	if sizeAdd <= 0 {
 		return
@@ -1369,8 +1391,9 @@ func (m *V6Map[K, V]) Grow(sizeAdd int) {
 	}
 }
 
-// Shrink reduces the capacity to fit the current size.
-// It never shrinks below the initial capacity (WithCapacity).
+// Shrink reduces the table to fit the current live entries, subject to
+// the minimum set by [WithCapacity]. It can reclaim space reserved by
+// [V6Map.Grow] and works whether or not [WithAutoShrink] is enabled.
 func (m *V6Map[K, V]) Shrink() {
 	table := m.table.Load()
 	if table == nil {

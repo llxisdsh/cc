@@ -206,6 +206,13 @@ const (
 	probeLimitReached = -1
 	minSlotsPerChunk  = 32 // DWHT and OFHT use individual slots.
 
+	// Sample point deletes before summing striped counters.
+	shrinkCheckMask = 31
+
+	// All probe tables use the same two striped counters.
+	probeOccupied   = 0
+	probeTombstones = 1
+
 	// The resize owner changes allocating from 0 to 1. A waiting writer
 	// can mark it 2 without taking ownership. The field never resets.
 	// Helpers watch nextTable or the current table pointer for progress.
@@ -219,6 +226,38 @@ func probeResizeChunks(length, cpus, minChunk uintptr) (uint32, uintptr) {
 	want := min(length/minChunk, cpus*resizeOverPartition)
 	shift := bits.Len(uint(max(want, 1))) - 1
 	return 1 << shift, length >> shift
+}
+
+// Reusing a tombstone can make a hot key hit the same sample repeatedly.
+// Avoid a global sum while the local stripe still looks dense. Updates
+// can run on different Ps, so only use this as a hint.
+func probeShrinkSample(local uintptr, size *PooledLocalCounterN) bool {
+	return local&shrinkCheckMask == 0 && int(local) > int(size.Get(probeOccupied)/2)
+}
+
+// probeShrinkLen claims a sparse table after a deletion. Zero means the
+// caller has no work. Once claimed, frozen slots require a replacement even
+// if in-flight inserts have brought the load back above the threshold.
+func probeShrinkLen(
+	oldLen, minLen, lanes uintptr, size *PooledLocalCounterN, allocating *atomic.Uint32,
+	calcLen func(int) uintptr, freezeAndCount func() int,
+) (length uintptr, empty bool) {
+	if oldLen <= minLen || allocating.Load() != 0 {
+		return 0, false
+	}
+	threshold := oldLen * lanes / shrinkFraction
+	// An inconsistent negative sample wraps and skips this attempt.
+	if size.Value(probeOccupied)-size.Value(probeTombstones) >= threshold ||
+		!allocating.CompareAndSwap(0, probeAllocating) {
+		return 0, false
+	}
+	live := freezeAndCount()
+	if uintptr(live) >= threshold {
+		// In-flight inserts may even have crossed the growth threshold.
+		return max(oldLen, calcLen(live)), false
+	}
+	// Leave room for another live set, just as after a bulk deletion in Map.
+	return max(calcLen(live*2), minLen), live == 0
 }
 
 // probeResizeLen sizes the next table by live entries. Tombstones count

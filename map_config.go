@@ -26,22 +26,20 @@ type MapConfig struct {
 	// will panic if valEqual is nil.
 	valEqual EqualFunc
 
-	// capacity provides an estimate of the expected number of entries.
-	// This is used to pre-allocate the underlying hash table with appropriate
-	// capacity, reducing the need for resizing during initial population.
-	// If zero or negative, the default minimum capacity will be used.
-	// The actual capacity will be rounded up to the next power of 2.
+	// capacity determines the initial and minimum table size.
 	capacity int
 
 	// autoShrink allows sparse tables to shrink automatically.
 	autoShrink bool
 }
 
-// WithCapacity configuring new Map instance with capacity enough
-// to hold cap entries. The capacity is treated as the minimal
-// capacity, meaning that the underlying hash table will never shrink
-// to a smaller capacity. If cap is zero or negative, the value
-// is ignored.
+// WithCapacity sizes the initial table for cap entries. Each map rounds
+// this hint to a supported table size and keeps that size as its minimum,
+// including after Clear, Shrink or automatic shrinking. Non-positive
+// values are ignored.
+//
+// Use this option for capacity to keep across batches. Where available,
+// Grow preallocates additional space without raising the minimum.
 func WithCapacity(cap int) func(*MapConfig) {
 	return func(c *MapConfig) {
 		if cap > 0 {
@@ -50,19 +48,26 @@ func WithCapacity(cap int) func(*MapConfig) {
 	}
 }
 
-// WithAutoShrink lets a sparse table shrink automatically, down to the
-// minimum set by [WithCapacity]. Automatic shrinking is disabled by default
-// to avoid repeated resizing when the load fluctuates.
+// WithAutoShrink allows a sparse table to shrink down to the minimum set
+// by [WithCapacity]. It is off by default to avoid repeated resizing when
+// the load fluctuates. A shrink may reclaim space reserved by Grow, even
+// if the caller has not finished inserting the batch.
 //
-// [Map] and [FunnelMap] may shrink after deletions when the total entry
-// count falls below one eighth of the primary table's slot count.
+// Maps sample successful deletions and may shrink when the live count
+// falls below one eighth of the primary slots. ComputeRange may check
+// once at the end, even on early stop, and only for a table it deleted
+// from. [MapRebuild.ComputeRange] skips this check. The exact timing
+// depends on the implementation and concurrent writes. An operation
+// that triggers a shrink may have to copy the table before returning.
 //
-// [FlatMap] ([V6Map]), [V28Map], [DWHTMap] and [OFHTMap] check when an
-// insertion triggers tombstone compaction. Deletion alone does not resize
-// these tables. Without this option, compaction retains capacity.
-// Builds that alias a type to [Map] follow Map's behavior.
+// [FlatMap] ([V6Map]), [V28Map], [DWHTMap] and [OFHTMap] may also shrink
+// during insertion-triggered tombstone compaction. Without this option
+// compaction cannot reduce capacity. Builds that alias a type to [Map] follow
+// Map's behavior.
 //
-// Explicit Shrink calls do not require this option.
+// If you frequently drain and refill the map, leave this option off to
+// reuse the allocated space. [Map], [FunnelMap] and [FlatMap] also offer
+// Grow before a batch and Shrink after cleanup for explicit control.
 func WithAutoShrink() func(*MapConfig) {
 	return func(c *MapConfig) {
 		c.autoShrink = true

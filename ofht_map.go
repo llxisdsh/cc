@@ -70,8 +70,8 @@ const (
 //     the slot keeps its key but clears its value so only the original key may
 //     revive its own tombstone; arbitrary tombstone reuse could hide an equal
 //     key later in the probe sequence. Tombstones count as occupied until
-//     compaction. With [WithAutoShrink], insertion-triggered compaction may
-//     also shrink a sparse table.
+//     compaction. With [WithAutoShrink], deletions and insertion-triggered
+//     compaction may shrink a sparse table.
 //   - Probing is bounded by a per-table probeLimit. Exhausting it triggers a
 //     resize, and the published next-table limit is derived from the largest
 //     probe distance observed during copy.
@@ -156,8 +156,8 @@ const (
 
 const (
 	// occupied tracks physical slots that are no longer Empty.
-	ofhtCntOccupied = iota
-	ofhtCntTombstones
+	ofhtCntOccupied   = probeOccupied
+	ofhtCntTombstones = probeTombstones
 )
 
 // NewOFHTMap creates an experimental OFHT-style map.
@@ -747,7 +747,10 @@ func (m *OFHTMap[K, V]) deleteFrom(
 			}
 			slot.val.WriteUnfenced(*new(V))
 			slot.ctrl.Store(ofhtCtrlDelete(busyCtrl))
-			table.size.Add(ofhtCntTombstones, 1)
+			local := table.size.Add(ofhtCntTombstones, 1)
+			if m.shrinkOn && table.mask >= m.minLen && probeShrinkSample(local, &table.size) {
+				m.shrinkIfNeeded(table)
+			}
 			return ofhtStoreOK, prev, true
 		} else if state == ofhtStateEmpty {
 			return ofhtStoreOK, *new(V), false
@@ -860,7 +863,10 @@ func (m *OFHTMap[K, V]) compareAndDeleteIn(
 			}
 			slot.val.WriteUnfenced(*new(V))
 			slot.ctrl.Store(ofhtCtrlDelete(busyCtrl))
-			table.size.Add(ofhtCntTombstones, 1)
+			local := table.size.Add(ofhtCntTombstones, 1)
+			if m.shrinkOn && table.mask >= m.minLen && probeShrinkSample(local, &table.size) {
+				m.shrinkIfNeeded(table)
+			}
 			return ofhtStoreOK, true
 		} else if state == ofhtStateEmpty {
 			return ofhtStoreOK, false
@@ -871,6 +877,17 @@ func (m *OFHTMap[K, V]) compareAndDeleteIn(
 		}
 	}
 	return ofhtStoreOK, false
+}
+
+func (m *OFHTMap[K, V]) shrinkIfNeeded(old *ofhtTable[K, V]) {
+	if m.table.Load() != old {
+		return
+	}
+	nextLen, empty := probeShrinkLen(old.mask+1, m.minLen, 1, &old.size,
+		&old.allocating, ofhtCalcSlotLen, old.freezeAndCount)
+	if nextLen != 0 {
+		m.startResize(old, nextLen, empty)
+	}
 }
 
 func (m *OFHTMap[K, V]) resizeIfNeeded(table *ofhtTable[K, V]) {
@@ -905,6 +922,10 @@ func (m *OFHTMap[K, V]) tryResize(old *ofhtTable[K, V], occupied int) *ofhtTable
 	if aggressive && current >= old.growCap && old.stripeCap <= ofhtGrowCheckMask+1 {
 		nextLen = max(nextLen, (old.mask+1)<<1)
 	}
+	return m.startResize(old, nextLen, empty)
+}
+
+func (m *OFHTMap[K, V]) startResize(old *ofhtTable[K, V], nextLen uintptr, empty bool) *ofhtTable[K, V] {
 	next := newOFHTTable[K, V](nextLen)
 	if empty {
 		return publishProbeTable(&m.table, old, next)

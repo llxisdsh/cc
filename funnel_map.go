@@ -750,6 +750,11 @@ slowPath:
 		if overflow {
 			table.overflow.Delete(*key)
 			root.Unlock()
+			// Overflow deletes do not empty an inline bucket. Sample the
+			// skip list count, including the last overflow entry.
+			if m.shrinkOn && table.mask >= m.minLen && table.overflow.Size()&shrinkCheckMask == 0 {
+				m.shrinkIfNeeded(table, automaticResize)
+			}
 			return retV, it.loaded
 		}
 		// Delete
@@ -758,19 +763,8 @@ slowPath:
 		root.UnlockWithMeta(newMeta)
 		table.size.Add(0, ^uintptr(0))
 
-		// Check if table shrinking is needed
-		if m.shrinkOn {
-			if newMeta&metaDataMask == metaEmpty {
-				if loadPtr(&m.rs) == nil {
-					tableLen := table.mask + 1
-					if m.minLen < tableLen {
-						totalSize := int(table.size.Value(0)) + table.overflow.Size()
-						if totalSize < int(tableLen*fEntriesPerBucket/shrinkFraction) {
-							m.tryResize(table, mapShrinkHint, automaticResize)
-						}
-					}
-				}
-			}
+		if m.shrinkOn && newMeta&metaDataMask == metaEmpty && table.mask >= m.minLen {
+			m.shrinkIfNeeded(table, automaticResize)
 		}
 		return retV, it.loaded
 	default:
@@ -884,8 +878,8 @@ func (m *FunnelMap[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 //     helps complete copying and restarts. A key may be visited again.
 //   - Provides weakly consistent iteration: entries may be updated, added,
 //     or removed concurrently, and may or may not be observed.
-//   - With [WithAutoShrink], deletions may trigger one shrink after the scan
-//     releases its locks.
+//   - With [WithAutoShrink], deletions on the current table may trigger one
+//     shrink after the scan.
 //
 // Parameters:
 //   - yield: user function applied to each key-value pair.
@@ -903,11 +897,10 @@ restart:
 	// Reset on restart so old deletes cannot undo a concurrent Grow.
 	// Local atomic uint32 avoids carrying a loop flag in a register across yield:
 	// 0 = disabled, 1 = armed (auto-shrink on), 2 = deleted.
-	var initShrink uint32
+	var shrinkState uint32
 	if m.shrinkOn {
-		initShrink = 1
+		shrinkState = 1
 	}
-	shrinkState := initShrink
 
 	// Writers and copiers use the same root lock. Validate the table after
 	// locking, including for overflow entries, before invoking user code.
@@ -1021,22 +1014,22 @@ restart:
 
 done:
 	if atomic.LoadUint32(&shrinkState) == 2 {
-		m.shrinkAfterRange(table)
+		m.shrinkIfNeeded(table, automaticShrinkFit)
 	}
 }
 
-// Only shrink the scanned table. tryResize rechecks the table and load
+// Only shrink the table we deleted from. tryResize rechecks the table and load
 // after taking ownership, without retrying on a replacement table.
 //
 //go:noinline
-func (m *FunnelMap[K, V]) shrinkAfterRange(table *funnelTable[K, V]) {
-	if !m.shrinkOn || loadPtr(&m.rs) != nil {
+func (m *FunnelMap[K, V]) shrinkIfNeeded(table *funnelTable[K, V], mode int) {
+	if loadPtr(&m.rs) != nil || loadPtr(&m.table) != unsafe.Pointer(table) {
 		return
 	}
 	tableLen := table.mask + 1
 	if m.minLen < tableLen &&
 		int(table.size.Value(0))+table.overflow.Size() < int(tableLen*fEntriesPerBucket/shrinkFraction) {
-		m.tryResize(table, mapShrinkHint, automaticShrinkFit)
+		m.tryResize(table, mapShrinkHint, mode)
 	}
 }
 
@@ -1052,17 +1045,13 @@ func (m *FunnelMap[K, V]) Clear() {
 	})
 }
 
-// Grow increases the map's capacity by sizeAdd entries to accommodate future
-// growth. This pre-allocation avoids rehashing when adding new entries up to
-// the new capacity.
+// Grow preallocates space for sizeAdd additional entries based on the
+// current live count. It does nothing if sizeAdd is non-positive or the
+// table is already large enough.
 //
-// Parameters:
-//   - sizeAdd specifies the number of additional entries the map should be able
-//     to hold.
-//
-// Notes:
-//   - If the current remaining capacity already exceeds sizeAdd, no growth will
-//     be triggered.
+// Call Grow before a batch of inserts. It does not raise the minimum set
+// by [WithCapacity]. [FunnelMap.Shrink] or [WithAutoShrink] can reclaim
+// this space, including during the batch.
 func (m *FunnelMap[K, V]) Grow(sizeAdd int) {
 	if sizeAdd <= 0 {
 		return
@@ -1073,8 +1062,9 @@ func (m *FunnelMap[K, V]) Grow(sizeAdd int) {
 	m.doResize(mapGrowHint, sizeAdd)
 }
 
-// Shrink reduces the capacity to fit the current size,
-// always executes regardless of WithAutoShrink.
+// Shrink reduces the table to fit the current live entries, subject to
+// the minimum set by [WithCapacity]. It can reclaim space reserved by
+// [FunnelMap.Grow] and works whether or not [WithAutoShrink] is enabled.
 func (m *FunnelMap[K, V]) Shrink() {
 	table := (*funnelTable[K, V])(loadPtr(&m.table))
 	if table == nil || table.mask+1 <= m.minLen {

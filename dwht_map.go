@@ -72,7 +72,7 @@ const (
 //     only the original key may revive its tombstone. Reusing one for a
 //     different key could hide an equal key later in the probe sequence.
 //     Tombstones count as occupied until compaction. With [WithAutoShrink],
-//     insertion-triggered compaction may also shrink a sparse table.
+//     deletions and insertion-triggered compaction may shrink a sparse table.
 //   - Probing is bounded by a per-table probeLimit. Exhausting it triggers a
 //     resize, and the published next-table limit is derived from the largest
 //     probe distance observed during copy.
@@ -204,8 +204,8 @@ const (
 
 const (
 	// occupied tracks physical slots that are no longer Empty.
-	dwhtCntOccupied = iota
-	dwhtCntTombstones
+	dwhtCntOccupied   = probeOccupied
+	dwhtCntTombstones = probeTombstones
 )
 
 // NewDWHTMap creates an experimental DWHT-style map.
@@ -800,7 +800,10 @@ func (m *DWHTMap[K, V]) deleteFrom(
 				continue
 			}
 
-			table.size.Add(dwhtCntTombstones, 1)
+			local := table.size.Add(dwhtCntTombstones, 1)
+			if m.shrinkOn && table.mask >= m.minLen && probeShrinkSample(local, &table.size) {
+				m.shrinkIfNeeded(table)
+			}
 			return dwhtStoreOK, prev, true
 		} else if state == dwhtStateEmpty {
 			return dwhtStoreOK, *new(V), false
@@ -898,13 +901,27 @@ func (m *DWHTMap[K, V]) compareAndDeleteIn(
 				continue
 			}
 
-			table.size.Add(dwhtCntTombstones, 1)
+			local := table.size.Add(dwhtCntTombstones, 1)
+			if m.shrinkOn && table.mask >= m.minLen && probeShrinkSample(local, &table.size) {
+				m.shrinkIfNeeded(table)
+			}
 			return dwhtStoreOK, true
 		} else if state == dwhtStateEmpty {
 			return dwhtStoreOK, false
 		}
 	}
 	return dwhtStoreOK, false
+}
+
+func (m *DWHTMap[K, V]) shrinkIfNeeded(old *dwhtTable[K, V]) {
+	if m.table.Load() != old {
+		return
+	}
+	nextLen, empty := probeShrinkLen(old.mask+1, m.minLen, 1, &old.size,
+		&old.allocating, dwhtCalcSlotLen, old.freezeAndCount)
+	if nextLen != 0 {
+		m.startResize(old, nextLen, empty)
+	}
 }
 
 func (m *DWHTMap[K, V]) resizeIfNeeded(table *dwhtTable[K, V]) {
@@ -939,6 +956,10 @@ func (m *DWHTMap[K, V]) tryResize(old *dwhtTable[K, V], occupied int) *dwhtTable
 	if aggressive && current >= old.growCap && old.stripeCap <= dwhtGrowCheckMask+1 {
 		nextLen = max(nextLen, (old.mask+1)<<1)
 	}
+	return m.startResize(old, nextLen, empty)
+}
+
+func (m *DWHTMap[K, V]) startResize(old *dwhtTable[K, V], nextLen uintptr, empty bool) *dwhtTable[K, V] {
 	next := newDWHTTable[K, V](nextLen)
 	if empty {
 		return publishProbeTable(&m.table, old, next)

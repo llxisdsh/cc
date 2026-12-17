@@ -650,6 +650,7 @@ func TestV28MapAutomaticCompactionCapacity(t *testing.T) {
 		old := m.table.Load()
 		occupied := int(old.size.Value(v28CntOccupied))
 		return probeTestTable{
+			shrinkOn:   &m.shrinkOn,
 			length:     old.mask + 1,
 			growCap:    old.growCap,
 			tombstones: old.size.Value(v28CntTombstones),

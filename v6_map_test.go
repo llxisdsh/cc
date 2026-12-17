@@ -1343,11 +1343,12 @@ func TestV6MapFrozenBucketRemainsReadable(t *testing.T) {
 }
 
 func TestV6MapShrinkWithInFlightInserts(t *testing.T) {
-	t.Run("manual", func(t *testing.T) { testV6InFlightInserts(t, false) })
-	t.Run("automatic", func(t *testing.T) { testV6InFlightInserts(t, true) })
+	for _, mode := range []string{"manual", "compaction", "delete"} {
+		t.Run(mode, func(t *testing.T) { testV6InFlightInserts(t, mode) })
+	}
 }
 
-func testV6InFlightInserts(t *testing.T, automatic bool) {
+func testV6InFlightInserts(t *testing.T, mode string) {
 	t.Helper()
 	m := NewFlatMap[int, int](WithAutoShrink(),
 		WithKeyHasher(func(k int, _ uintptr) uintptr { return uintptr(k) << 7 }))
@@ -1372,9 +1373,12 @@ func testV6InFlightInserts(t *testing.T, automatic bool) {
 	entered.Wait()
 	done := make(chan struct{})
 	go func() {
-		if automatic {
+		switch mode {
+		case "delete":
+			m.shrinkIfNeeded(old)
+		case "compaction":
 			m.tryResize(old, 0)
-		} else {
+		default:
 			m.Shrink()
 		}
 		close(done)
@@ -1396,9 +1400,63 @@ func testV6InFlightInserts(t *testing.T, automatic bool) {
 	}
 }
 
+func TestV6MapComputeRangeAutoShrink(t *testing.T) {
+	m := NewV6Map[int, int](WithAutoShrink(), WithCapacity(512))
+	m.Grow(8192)
+	old := m.table.Load()
+	for k := range 64 {
+		m.Store(k, k)
+	}
+	m.ComputeRange(func(e *MapEntry[int, int]) bool { e.Update(42); return true })
+	m.Rebuild(func(r *MapRebuild[int, int]) {
+		left := 64
+		r.ComputeRange(func(e *MapEntry[int, int]) bool {
+			e.Delete()
+			left--
+			return left > 2
+		})
+	})
+	if m.table.Load() != old || m.Size() != 2 {
+		t.Fatal("update or Rebuild changed capacity or left unexpected entries")
+	}
+	m.ComputeRange(func(e *MapEntry[int, int]) bool { e.Delete(); return false })
+	if m.Size() != 1 || m.table.Load().bucketLen() != m.minLen {
+		t.Fatalf("after early stop: size=%d buckets=%d, want 1 and %d", m.Size(), m.table.Load().bucketLen(), m.minLen)
+	}
+	m.Grow(8192)
+	m.ComputeRange(func(e *MapEntry[int, int]) bool { e.Delete(); return true })
+	if m.Size() != 0 || m.table.Load().bucketLen() != m.minLen {
+		t.Fatal("deleting the last entry did not restore the configured minimum")
+	}
+}
+
+func TestV6MapComputeRangePreservesGrow(t *testing.T) {
+	m := NewV6Map[int, int](WithAutoShrink())
+	m.Store(1, 1)
+	m.Store(2, 2)
+	old := m.table.Load()
+	done := make(chan struct{})
+	m.ComputeRange(func(e *MapEntry[int, int]) bool {
+		if e.Key() == 1 {
+			e.Delete()
+			// The copier cannot freeze this bucket until the callback returns.
+			go func() {
+				m.Grow(8192)
+				close(done)
+			}()
+			waitForCondition(t, func() bool { return old.nextTable.Load() != nil })
+		}
+		return true
+	})
+	<-done
+	if m.table.Load().bucketLen() < v6CalcBucketLen(8193) || m.Size() != 1 {
+		t.Fatal("a deletion on the old table undid Grow")
+	}
+}
+
 func TestV6MapAutomaticCompactionKeepsWritableCapacity(t *testing.T) {
 	// Distinct old buckets keep the later writes from reusing any tombstone.
-	m := NewFlatMap[int, int](WithAutoShrink(),
+	m := NewFlatMap[int, int](
 		WithKeyHasher(func(k int, _ uintptr) uintptr { return uintptr(k) << 7 }))
 	m.Grow(8192)
 	old := m.table.Load()
@@ -1410,6 +1468,7 @@ func TestV6MapAutomaticCompactionKeepsWritableCapacity(t *testing.T) {
 	// Recreate the gap between a writer observing occupied and winning the
 	// resize. Concurrent insert pressure sets aggressive=true, so compaction
 	// preserves writable capacity instead of pausing writers to shrink.
+	m.shrinkOn = true // Enable only after building the tombstone fixture.
 	occupied := int(old.size.Value(v6CntOccupied))
 	for k := tombs; k < tombs+live; k++ {
 		m.Store(k, k)
@@ -1430,6 +1489,7 @@ func TestV6MapAutomaticCompactionCapacity(t *testing.T) {
 		old := m.table.Load()
 		occupied := int(old.size.Value(v6CntOccupied))
 		return probeTestTable{
+			shrinkOn:   &m.shrinkOn,
 			length:     old.mask + 1,
 			growCap:    old.growCap,
 			tombstones: old.size.Value(v6CntTombstones),
@@ -1441,6 +1501,7 @@ func TestV6MapAutomaticCompactionCapacity(t *testing.T) {
 // The four probe maps use the same compaction policy. Capture the old
 // table and its sampled occupancy before starting a competing writer.
 type probeTestTable struct {
+	shrinkOn           *bool
 	length, tombstones uintptr
 	growCap            int
 	compact            func()
@@ -1449,6 +1510,8 @@ type probeTestTable struct {
 type probeTestMap interface {
 	Store(int, int)
 	Delete(int)
+	LoadAndDelete(int) (int, bool)
+	CompareAndDelete(int, int) bool
 	Load(int) (int, bool)
 	Size() int
 	Clear()
@@ -1469,6 +1532,44 @@ func testProbeCompaction[M probeTestMap](
 		m := newMap(WithCapacity(256), hash, WithAutoShrink())
 		checkProbeCompaction(t, m, lanes, true, func() probeTestTable { return snapshot(m) })
 	})
+	t.Run("deletesOnly", func(t *testing.T) {
+		// Stay on one stripe so the sampling points are deterministic.
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+		for _, auto := range []bool{false, true} {
+			opts := []func(*MapConfig){WithCapacity(1024)}
+			if auto {
+				opts = append(opts, WithAutoShrink())
+			}
+			m := newMap(opts...)
+			floor := snapshot(m).length
+			const n = 16384
+			for k := range n {
+				m.Store(k, k)
+			}
+			peak := snapshot(m).length
+			for k := 1; k < n; k++ {
+				switch k % 3 {
+				case 0:
+					m.Delete(k)
+				case 1:
+					if v, ok := m.LoadAndDelete(k); !ok || v != k {
+						t.Fatalf("LoadAndDelete(%d) = (%d, %t)", k, v, ok)
+					}
+				case 2:
+					if !m.CompareAndDelete(k, k) {
+						t.Fatalf("CompareAndDelete(%d) failed", k)
+					}
+				}
+			}
+			got := snapshot(m).length
+			if peak <= floor || got < floor || (got < peak) != auto {
+				t.Fatalf("auto=%t: length %d -> %d, minimum %d", auto, peak, got, floor)
+			}
+			if v, ok := m.Load(0); !ok || v != 0 || m.Size() != 1 {
+				t.Fatalf("auto=%t: Load(0)=(%d, %t) size=%d", auto, v, ok, m.Size())
+			}
+		}
+	})
 }
 
 func checkProbeCompaction(
@@ -1487,9 +1588,14 @@ func checkProbeCompaction(
 		for k := peak; k < n; k++ {
 			m.Store(k, k+1)
 		}
+		// Build the tombstone fixture without shrinking on delete. Restore
+		// the option before testing the insertion or the competing writer.
+		enabled := table().shrinkOn
+		*enabled = false
 		for k := keep; k < n; k++ {
 			m.Delete(k)
 		}
+		*enabled = shrink
 		return table()
 	}
 	check := func(t *testing.T, old probeTestTable, want uintptr) {

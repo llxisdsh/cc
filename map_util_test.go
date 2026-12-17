@@ -101,6 +101,40 @@ func TestProbeResizeChunks(t *testing.T) {
 	}
 }
 
+func TestProbeShrinkLen(t *testing.T) {
+	const oldLen, floor = 1024, 128
+	const threshold = oldLen / shrinkFraction
+	for _, tc := range []struct {
+		estimate, frozen int // -1 for frozen means no resize should be claimed.
+		want             uintptr
+	}{
+		{threshold, -1, 0},
+		{-1, -1, 0}, // An inconsistent sample must not trigger a freeze.
+		{threshold - 1, 0, floor},
+		{threshold - 1, 1, floor},
+		{threshold - 1, threshold - 1, 256},
+		{1, threshold, oldLen},  // In-flight writers restored the load.
+		{1, oldLen, 2 * oldLen}, // In-flight writers filled every slot.
+	} {
+		var allocating atomic.Uint32
+		size := NewPooledLocalCounterN(2)
+		size.Add(probeOccupied, oldLen)
+		size.Add(probeTombstones, uintptr(oldLen-tc.estimate))
+		// Reserve at least one empty slot for the next insertion.
+		calc := func(n int) uintptr { return nextPowOf2(uintptr(n + 1)) }
+		freeze := func() int {
+			if tc.frozen < 0 || allocating.Load() != probeAllocating {
+				t.Fatalf("unexpected freeze for %+v", tc)
+			}
+			return tc.frozen
+		}
+		got, empty := probeShrinkLen(oldLen, floor, 1, &size, &allocating, calc, freeze)
+		if got != tc.want || empty != (tc.frozen == 0) || (allocating.Load() != 0) != (got != 0) {
+			t.Errorf("%+v: length=%d, empty=%v, allocating=%d", tc, got, empty, allocating.Load())
+		}
+	}
+}
+
 func TestProbeResizeLen(t *testing.T) {
 	// One entry per slot makes the rounding and headroom easy to check.
 	calcLen := func(n int) uintptr { return nextPowOf2(uintptr(max(n, 1))) }

@@ -63,8 +63,8 @@ const (
 	// occupied tracks physical lanes that are no longer Empty: Full + Tombstone.
 	// tombstones tracks lanes currently in Deleted/Tombstone state, not total
 	// delete operations.
-	v28CntOccupied = iota
-	v28CntTombstones
+	v28CntOccupied   = probeOccupied
+	v28CntTombstones = probeTombstones
 )
 
 type v28Status uint8
@@ -84,8 +84,8 @@ const (
 // Reads use a bucket version snapshot; writes publish through a short
 // per-bucket writing window, and resize freezes old buckets before copying them.
 //
-// With [WithAutoShrink], an insertion that triggers tombstone compaction
-// may also shrink a sparse table. Deletion alone does not resize it.
+// With [WithAutoShrink], deletions and insertion-triggered tombstone
+// compaction may shrink a sparse table.
 //
 // Integer keys use the fast integer hash path. For string keys and key types
 // that Go marks as regular memory, V28Map automatically uses an internal
@@ -796,7 +796,10 @@ func (m *V28Map[K, V]) deleteIn(
 				e.val = *new(V)
 				v28StoreTag(b, lane, v28TagDeleted)
 				v28EndWriteModified(b, ctrl)
-				table.size.Add(v28CntTombstones, 1)
+				local := table.size.Add(v28CntTombstones, 1)
+				if m.shrinkOn && table.mask >= m.minLen && probeShrinkSample(local, &table.size) {
+					m.shrinkIfNeeded(table)
+				}
 				return v28OK, prev, true
 			}
 			match &= match - 1
@@ -916,7 +919,10 @@ func (m *V28Map[K, V]) compareAndDeleteIn(
 				e.val = *new(V)
 				v28StoreTag(b, lane, v28TagDeleted)
 				v28EndWriteModified(b, ctrl)
-				table.size.Add(v28CntTombstones, 1)
+				local := table.size.Add(v28CntTombstones, 1)
+				if m.shrinkOn && table.mask >= m.minLen && probeShrinkSample(local, &table.size) {
+					m.shrinkIfNeeded(table)
+				}
 				return v28OK, true
 			}
 			match &= match - 1
@@ -986,7 +992,10 @@ func (m *V28Map[K, V]) computeIn(
 					e.val = *new(V)
 					v28StoreTag(b, lane, v28TagDeleted)
 					v28EndWriteModified(b, ctrl)
-					table.size.Add(v28CntTombstones, 1)
+					local := table.size.Add(v28CntTombstones, 1)
+					if m.shrinkOn && table.mask >= m.minLen && probeShrinkSample(local, &table.size) {
+						m.shrinkIfNeeded(table)
+					}
 					return v28OK, it.entry.val, true, false
 				default:
 					v28EndWriteUnchanged(b, ctrl)
@@ -1068,6 +1077,17 @@ func (m *V28Map[K, V]) computeIn(
 	return v28Full, *new(V), false, false
 }
 
+func (m *V28Map[K, V]) shrinkIfNeeded(old *v28Table[K, V]) {
+	if m.table.Load() != old {
+		return
+	}
+	nextLen, empty := probeShrinkLen(old.mask+1, m.minLen, v28SlotsPerBucket, &old.size,
+		&old.allocating, v28CalcBucketLen, old.freezeAndCount)
+	if nextLen != 0 {
+		m.startResize(old, nextLen, empty)
+	}
+}
+
 func (m *V28Map[K, V]) resizeIfNeeded(table *v28Table[K, V]) {
 	if v28EnableStoreInGrow && table.allocating.Load() != 0 {
 		return
@@ -1096,6 +1116,10 @@ func (m *V28Map[K, V]) tryResize(old *v28Table[K, V], occupied int) *v28Table[K,
 	aggressive := occupied == probeLimitReached || v28EnableAggressiveGrow && current-occupied >= 2
 	nextLen, empty := probeResizeLen(old.bucketLen(), m.minLen, live,
 		aggressive, m.shrinkOn, v28CalcBucketLen, old.freezeAndCount, &old.allocating)
+	return m.startResize(old, nextLen, empty)
+}
+
+func (m *V28Map[K, V]) startResize(old *v28Table[K, V], nextLen uintptr, empty bool) *v28Table[K, V] {
 	if !empty && nextLen < old.bucketLen() {
 		nextLen = bucketShrinkLen(old.bucketLen(), nextLen, unsafe.Sizeof(v28Bucket{}))
 	}

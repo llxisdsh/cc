@@ -784,6 +784,20 @@ func TestFunnelMapComputeRangeSerializesOverflowUpdates(t *testing.T) {
 	}
 }
 
+func TestFunnelMapDeleteLastOverflowShrinks(t *testing.T) {
+	m := NewFunnelMap[int, int](WithAutoShrink(), WithKeyHasher(func(int, uintptr) uintptr { return 0 }))
+	m.Grow(4096)
+	before := (*funnelTable[int, int])(loadPtr(&m.table)).mask + 1
+	for k := range int(fEntriesPerBucket) + 1 {
+		m.Store(k, k)
+	}
+	m.Delete(int(fEntriesPerBucket))
+	after := (*funnelTable[int, int])(loadPtr(&m.table)).mask + 1
+	if after != before/2 || m.Size() != int(fEntriesPerBucket) {
+		t.Fatalf("overflow delete: roots %d -> %d, size %d", before, after, m.Size())
+	}
+}
+
 func TestFunnelMapComputeRangeAutoShrink(t *testing.T) {
 	tableLen := func(m *FunnelMap[int, int]) uintptr {
 		return (*funnelTable[int, int])(loadPtr(&m.table)).mask + 1
