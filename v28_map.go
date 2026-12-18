@@ -598,7 +598,7 @@ func (m *V28Map[K, V]) storeIn(
 				}
 				e.val = *val
 				v28EndWriteModified(b, ctrl)
-				return v28OK, *val, true, false
+				return v28OK, v, true, false
 			}
 			match &= match - 1
 		}
@@ -643,6 +643,8 @@ func (m *V28Map[K, V]) storeIn(
 						}
 						return status, *new(V), false, false
 					}
+					// Reinsertion owns the new key representation, even for +/-0.
+					e.key = *key
 					e.val = *val
 					v28StoreTag(b, lane, tag)
 					v28EndWriteModified(b, ctrl)
@@ -976,7 +978,7 @@ func (m *V28Map[K, V]) computeIn(
 					return status, *new(V), false, false
 				}
 				it := MapEntry[K, V]{
-					entry:  entryNoHash[K, V]{key: *key, val: v},
+					entry:  entryNoHash[K, V]{key: k, val: v},
 					loaded: true,
 				}
 				fn(noEscape(&it))
@@ -1061,6 +1063,7 @@ func (m *V28Map[K, V]) computeIn(
 						v28EndWriteUnchanged(b, ctrl)
 						return v28OK, *new(V), false, false
 					}
+					e.key = *key
 					e.val = it.entry.val
 					v28StoreTag(b, lane, tag)
 					v28EndWriteModified(b, ctrl)

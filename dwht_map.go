@@ -640,7 +640,9 @@ func (m *DWHTMap[K, V]) storeInto(
 			}
 
 			if newEntry == nil {
-				newEntry = &dwhtEntry[K, V]{key: *key, val: *val}
+				newEntry = &dwhtEntry[K, V]{key: e.key, val: *val}
+			} else {
+				newEntry.key = e.key
 			}
 			newCtrl := dwhtCtrlUpdate(ctrl)
 			if !asm.DWCAS(unsafe.Pointer(slot), ctrl, entry, newCtrl, unsafe.Pointer(newEntry)) {
@@ -668,6 +670,8 @@ func (m *DWHTMap[K, V]) storeInto(
 			}
 			if newEntry == nil {
 				newEntry = &dwhtEntry[K, V]{key: *key, val: *val}
+			} else {
+				newEntry.key = *key
 			}
 			newCtrl := dwhtCtrlInsert(ctrl, h)
 			if !asm.DWCAS(unsafe.Pointer(slot), ctrl, entry, newCtrl, unsafe.Pointer(newEntry)) {
@@ -680,6 +684,8 @@ func (m *DWHTMap[K, V]) storeInto(
 			entry := atomic.LoadPointer(&slot.entry)
 			if newEntry == nil {
 				newEntry = &dwhtEntry[K, V]{key: *key, val: *val}
+			} else {
+				newEntry.key = *key
 			}
 			newCtrl := dwhtCtrlInsert(ctrl, h)
 			if !asm.DWCAS(unsafe.Pointer(slot), ctrl, entry, newCtrl, unsafe.Pointer(newEntry)) {
@@ -733,7 +739,9 @@ func (m *DWHTMap[K, V]) loadAndUpdateIn(
 				}
 			}
 			if newEntry == nil {
-				newEntry = &dwhtEntry[K, V]{key: *key, val: *val}
+				newEntry = &dwhtEntry[K, V]{key: e.key, val: *val}
+			} else {
+				newEntry.key = e.key
 			}
 			newCtrl := dwhtCtrlUpdate(ctrl)
 			if !asm.DWCAS(unsafe.Pointer(slot), ctrl, entry, newCtrl, unsafe.Pointer(newEntry)) {
@@ -780,8 +788,9 @@ func (m *DWHTMap[K, V]) deleteFrom(
 			if dwhtCtrlH2(ctrl) != h {
 				continue
 			}
-			entry := atomic.LoadPointer(&slot.entry)
+			entry := slot.fullEntry(ctrl, m.valHasPointers)
 			if entry == nil {
+				probe--
 				continue
 			}
 			e := (*dwhtEntry[K, V])(entry)
@@ -847,7 +856,9 @@ func (m *DWHTMap[K, V]) compareAndSwapIn(
 			}
 
 			if newEntry == nil {
-				newEntry = &dwhtEntry[K, V]{key: *key, val: *newVal}
+				newEntry = &dwhtEntry[K, V]{key: e.key, val: *newVal}
+			} else {
+				newEntry.key = e.key
 			}
 			newCtrl := dwhtCtrlUpdate(ctrl)
 			if !asm.DWCAS(unsafe.Pointer(slot), ctrl, entry, newCtrl, unsafe.Pointer(newEntry)) {

@@ -3,6 +3,7 @@
 package cc
 
 import (
+	"math"
 	"math/bits"
 	"runtime"
 	"sync"
@@ -767,4 +768,30 @@ func TestDWHTMapCompareWithInterfaceValues(t *testing.T) {
 	testCompareCustomEqualOnce(t, func(opts ...func(*MapConfig)) interfaceComparableMap[any] {
 		return NewDWHTMap[int, any](opts...)
 	})
+}
+
+func TestDWHTMapSignedZeroKeyRepresentation(t *testing.T) {
+	m := NewDWHTMap[float64, int](WithCapacity(128))
+	m.Store(0, 1)
+	m.Delete(0)
+	// Revive same-key tombstone with -0.0; reinsertion owns the new sign bit.
+	m.Store(math.Copysign(0, -1), 2)
+	// Updates with +0.0 must preserve the stored -0.0 representation.
+	m.Store(0, 3)
+	if prev, ok := m.LoadAndUpdate(0, 4); !ok || prev != 3 {
+		t.Fatalf("LoadAndUpdate=(%d, %t), want (3, true)", prev, ok)
+	}
+	if !m.CompareAndSwap(0, 4, 5) {
+		t.Fatal("CompareAndSwap failed")
+	}
+	var keptNegZero bool
+	m.Range(func(k float64, v int) bool {
+		if k == 0 {
+			keptNegZero = math.Signbit(k) && v == 5
+		}
+		return true
+	})
+	if !keptNegZero {
+		t.Fatal("DWHTMap did not preserve -0 key across tombstone revival and updates")
+	}
 }

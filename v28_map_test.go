@@ -674,3 +674,59 @@ func TestV28MapCompareWithInterfaceValues(t *testing.T) {
 		return NewV28Map[int, any](opts...)
 	})
 }
+
+func TestV28MapSignedZeroKeyRepresentation(t *testing.T) {
+	// Fill all 28 lanes in one bucket so deleting +0.0 and reinserting -0.0
+	// exercises the same-key tombstone reuse path.
+	for _, viaCompute := range []bool{false, true} {
+		m := NewV28Map[float64, int](
+			WithCapacity(64),
+			WithKeyHasher(func(float64, uintptr) uintptr { return 1 << 8 }),
+		)
+		m.Store(0, 1)
+		for k := 1; k < v28SlotsPerBucket; k++ {
+			m.Store(float64(k), k)
+		}
+		m.Delete(0)
+		negZero := math.Copysign(0, -1)
+		if viaCompute {
+			m.Compute(negZero, func(e *MapEntry[float64, int]) {
+				if e.Loaded() {
+					t.Fatal("expected absent entry after Delete")
+				}
+				e.Update(42)
+			})
+		} else {
+			m.Store(negZero, 42)
+		}
+
+		var seenNegZero bool
+		m.Compute(0, func(e *MapEntry[float64, int]) {
+			seenNegZero = e.Loaded() && e.Key() == 0 && math.Signbit(e.Key()) && e.Value() == 42
+			e.Update(43)
+		})
+		if !seenNegZero {
+			t.Fatalf("viaCompute=%t: Compute did not expose stored -0 key after tombstone reuse", viaCompute)
+		}
+
+		// Verify storeIn returns previous value on overwrite (matching V6Map).
+		table := m.table.Load()
+		key := float64(0)
+		val := 44
+		status, prev, loaded, _ := m.storeIn(table, &key, &val, m.hashKey(&key), false)
+		if status != v28OK || !loaded || prev != 43 {
+			t.Fatalf("viaCompute=%t: storeIn overwrite=(%v, %d, %t), want (v28OK, 43, true)", viaCompute, status, prev, loaded)
+		}
+
+		var keptNegZero bool
+		m.Range(func(k float64, v int) bool {
+			if k == 0 {
+				keptNegZero = math.Signbit(k) && v == 44
+			}
+			return true
+		})
+		if !keptNegZero {
+			t.Fatalf("viaCompute=%t: stored -0 key was not preserved", viaCompute)
+		}
+	}
+}
