@@ -639,12 +639,13 @@ slowPath:
 			if cacheHash[K]() {
 				e := (*entryWithHash[K, V])(ePtr)
 				if e.hash == hash && e.key == *key {
-					it.entry.val, it.loaded = e.val, true
+					it.entry.key, it.entry.val, it.loaded = e.key, e.val, true
 					break
 				}
 			} else {
-				if (*entryNoHash[K, V])(ePtr).key == *key {
-					it.entry.val, it.loaded = (*entryNoHash[K, V])(ePtr).val, true
+				e := (*entryNoHash[K, V])(ePtr)
+				if e.key == *key {
+					it.entry.key, it.entry.val, it.loaded = e.key, e.val, true
 					break
 				}
 			}
@@ -701,9 +702,9 @@ slowPath:
 			// Update
 			var newEntry unsafe.Pointer
 			if cacheHash[K]() {
-				newEntry = unsafe.Pointer(&entryWithHash[K, V]{hash: hash, key: *key, val: it.entry.val})
+				newEntry = unsafe.Pointer(&entryWithHash[K, V]{hash: hash, key: it.entry.key, val: it.entry.val})
 			} else {
-				newEntry = unsafe.Pointer(&entryNoHash[K, V]{key: *key, val: it.entry.val})
+				newEntry = unsafe.Pointer(&entryNoHash[K, V]{key: it.entry.key, val: it.entry.val})
 			}
 			storePtr(root.At(j), newEntry)
 			root.Unlock()
@@ -874,10 +875,11 @@ func (m *FunnelMap[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 //   - Allows concurrent writers during iteration.
 //   - Holds the root lock while calling yield and applying its change to
 //     an inline entry or an overflow node. yield must return normally.
-//   - Cooperates with concurrent grow/shrink; if a resize is detected, it
-//     helps complete copying and restarts. A key may be visited again.
+//   - After a resize, continues from the first unvisited root or overflow
+//     node. A table change does not replay earlier callbacks.
 //   - Provides weakly consistent iteration: entries may be updated, added,
-//     or removed concurrently, and may or may not be observed.
+//     or removed concurrently, and may or may not be observed. A NaN key or
+//     a key containing NaN moved by a concurrent resize may be skipped.
 //   - With [WithAutoShrink], deletions on the current table may trigger one
 //     shrink after the scan.
 //
@@ -886,7 +888,6 @@ func (m *FunnelMap[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 //
 // Recommendation: keep yield lightweight to reduce lock hold time.
 func (m *FunnelMap[K, V]) ComputeRange(yield func(e *MapEntry[K, V]) bool) {
-restart:
 	table := (*funnelTable[K, V])(loadPtr(&m.table))
 	if table == nil {
 		return
@@ -894,7 +895,6 @@ restart:
 	it := MapEntry[K, V]{
 		loaded: true,
 	}
-	// Reset on restart so old deletes cannot undo a concurrent Grow.
 	// Local atomic uint32 avoids carrying a loop flag in a register across yield:
 	// 0 = disabled, 1 = armed (auto-shrink on), 2 = deleted.
 	var shrinkState uint32
@@ -902,38 +902,17 @@ restart:
 		shrinkState = 1
 	}
 
-	// Writers and copiers use the same root lock. Validate the table after
-	// locking, including for overflow entries, before invoking user code.
-	lockRoot := func(b *funnelBucket) bool {
-		b.Lock()
-		if rs := (*funnelRebuildState)(loadPtr(&m.rs)); rs != nil {
-			switch rs.hint {
-			case mapGrowHint, mapShrinkHint:
-				if fShouldHelpResize(rs) {
-					b.Unlock()
-					m.helpCopyAndWait(rs)
-					return false
-				}
-			case mapRebuildBlockWritersHint:
-				b.Unlock()
-				rs.latch.Wait()
-				return false
-			}
-		}
-		if (*funnelTable[K, V])(loadPtr(&m.table)) != table {
-			b.Unlock()
-			return false
-		}
-		return true
-	}
-
 	for i := uintptr(0); i <= table.mask; i++ {
 		b := table.buckets.At(i)
 		if loadUint64(&b.meta) == metaEmpty && loadPtr(&m.rs) == nil && loadPtr(&m.table) == unsafe.Pointer(table) {
 			continue
 		}
-		if !lockRoot(b) {
-			goto restart
+		b.Lock()
+		if loadPtr(&m.rs) != nil || loadPtr(&m.table) != unsafe.Pointer(table) {
+			if !m.validateRangeRoot(table, b) {
+				m.computeRangeRemaining(table, i, nil, yield)
+				return
+			}
 		}
 
 		meta := loadUint64Fast(&b.meta)
@@ -997,8 +976,12 @@ restart:
 			// NaNs have no matching key writer. Root zero serializes traversals
 			// that modify these nodes and participates in the resize barrier.
 			b := table.buckets.At(h1v & table.mask)
-			if !lockRoot(b) {
-				goto restart
+			b.Lock()
+			if loadPtr(&m.rs) != nil || loadPtr(&m.table) != unsafe.Pointer(table) {
+				if !m.validateRangeRoot(table, b) {
+					m.computeRangeRemaining(table, table.mask+1, node, yield)
+					return
+				}
 			}
 			it.op = cancelOp
 			shouldContinue := table.overflow.computeNode(node, &nanPrevs, &it, yield)
@@ -1015,6 +998,113 @@ restart:
 done:
 	if atomic.LoadUint32(&shrinkState) == 2 {
 		m.shrinkIfNeeded(table, automaticShrinkFit)
+	}
+}
+
+// Called with b locked. Returns with the lock held only if table is still
+// current. A rebuild that kept the table only retries the lock.
+//
+//go:noinline
+func (m *FunnelMap[K, V]) validateRangeRoot(table *funnelTable[K, V], b *funnelBucket) bool {
+	for {
+		rs := (*funnelRebuildState)(loadPtr(&m.rs))
+		if rs == nil {
+			break
+		}
+		if (rs.hint == mapGrowHint || rs.hint == mapShrinkHint) && fShouldHelpResize(rs) {
+			b.Unlock()
+			m.helpCopyAndWait(rs)
+		} else if rs.hint == mapRebuildBlockWritersHint {
+			b.Unlock()
+			rs.latch.Wait()
+		} else {
+			break
+		}
+		b.Lock()
+	}
+	if loadPtr(&m.table) != unsafe.Pointer(table) {
+		b.Unlock()
+		return false
+	}
+	return true
+}
+
+// computeRangeRemaining walks the remaining roots and overflow nodes of the
+// retired table lock-free, then applies yield through the current table.
+// Only deletions made on the replacement table can trigger a shrink at the end.
+//
+//go:noinline
+func (m *FunnelMap[K, V]) computeRangeRemaining(
+	old *funnelTable[K, V],
+	start uintptr,
+	node *skipNode[K, V],
+	yield func(e *MapEntry[K, V]) bool,
+) {
+	var deletedFrom, deletedOn *funnelTable[K, V]
+	deleted := false
+	shouldContinue := true
+	fn := func(e *MapEntry[K, V]) {
+		if !e.Loaded() {
+			return
+		}
+		shouldContinue = yield(noEscape(e))
+		if e.op == deleteOp && m.shrinkOn {
+			deleted = true
+			deletedOn = (*funnelTable[K, V])(loadPtr(&m.table))
+		}
+	}
+
+	apply := func(keyPtr *K) bool {
+		if *keyPtr != *keyPtr {
+			return true
+		}
+		m.compute(keyPtr, nil, fn, computeSkipIfNotFound)
+		if deleted {
+			cur := (*funnelTable[K, V])(loadPtr(&m.table))
+			if cur == deletedOn || (deletedOn != nil && cur.mask < deletedOn.mask) {
+				deletedFrom = cur
+			}
+			deleted = false
+		}
+		return shouldContinue
+	}
+
+	for i := start; i <= old.mask; i++ {
+		b := old.buckets.At(i)
+		for marked := loadUint64(&b.meta) & fMetaMask; marked != 0; marked &= marked - 1 {
+			j := firstMarkedByteIndex(marked)
+			ptr := loadPtr(b.At(j))
+			if ptr == nil {
+				continue
+			}
+			var keyPtr *K
+			if cacheHash[K]() {
+				keyPtr = &(*entryWithHash[K, V])(ptr).key
+			} else {
+				keyPtr = &(*entryNoHash[K, V])(ptr).key
+			}
+			if !apply(keyPtr) {
+				goto done
+			}
+		}
+	}
+	if node == nil {
+		if head := old.overflow.loadHead(); head != nil {
+			node = head.next(0)
+		}
+	}
+	for ; node != nil; node = node.next(0) {
+		if !node.hasFlags(skipFlagLinked|skipFlagMarked, skipFlagLinked) {
+			continue
+		}
+		key := node.key
+		if !apply(noEscape(&key)) {
+			break
+		}
+	}
+done:
+	if deletedFrom != nil {
+		m.shrinkIfNeeded(deletedFrom, automaticShrinkFit)
 	}
 }
 

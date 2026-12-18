@@ -798,6 +798,121 @@ func TestFunnelMapDeleteLastOverflowShrinks(t *testing.T) {
 	}
 }
 
+func TestFunnelMapComputeRangeResizeProcessesRemainingOnce(t *testing.T) {
+	// All keys start in root 0. Grow splits overflow back into inline buckets;
+	// shrink folds inline buckets back into overflow.
+	const n = 64
+	for _, tc := range []struct {
+		name string
+		at   int
+	}{
+		{"grow", 1},
+		{"overflow", int(fEntriesPerBucket) + 3},
+		{"shrink", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewFunnelMap[int, int](WithKeyHasher(func(k int, _ uintptr) uintptr {
+				return uintptr(k) * minTableLen << h2Bits
+			}))
+			resize := func() { m.Grow(4096) }
+			if tc.name == "shrink" {
+				resize()
+				resize = m.Shrink
+			}
+			for k := range n {
+				m.Store(k, k)
+			}
+			done := make(chan struct{})
+			calls := 0
+			m.ComputeRange(func(e *MapEntry[int, int]) bool {
+				calls++
+				e.Update(e.Value() + 1)
+				if calls == tc.at {
+					go func() {
+						resize()
+						close(done)
+					}()
+					waitForCondition(t, func() bool {
+						rs := (*funnelRebuildState)(loadPtr(&m.rs))
+						return rs != nil && loadPtr(&rs.newTable) != nil
+					})
+				}
+				return true
+			})
+			<-done
+			if calls != n {
+				t.Fatalf("calls=%d, want %d", calls, n)
+			}
+			for k := range n {
+				if v, ok := m.Load(k); !ok || v != k+1 {
+					t.Fatalf("Load(%d)=(%d, %t), want (%d, true)", k, v, ok, k+1)
+				}
+			}
+		})
+	}
+
+	t.Run("remainingDeleteClearAndAutoShrink", func(t *testing.T) {
+		m := NewFunnelMap[float64, int](WithAutoShrink(), WithKeyHasher(func(k float64, _ uintptr) uintptr {
+			return uintptr(int(k)+1) << h2Bits
+		}))
+		old := (*funnelTable[float64, int])(loadPtr(&m.table))
+		m.Store(0, 1)
+		m.Store(1, 2)
+		m.Store(2, 3)
+		m.Store(math.NaN(), 9)
+		m.Grow(4096)
+		m.Delete(1)
+		m.Delete(0)
+		m.Store(math.Copysign(0, -1), 77)
+
+		seen := map[float64]int{}
+		m.computeRangeRemaining(old, 0, nil, func(e *MapEntry[float64, int]) bool {
+			if e.Key() == 0 && !math.Signbit(e.Key()) {
+				t.Fatalf("expected live -0 key, got +0")
+			}
+			seen[e.Key()]++
+			if e.Key() == 0 {
+				e.Update(78)
+			} else {
+				e.Delete()
+			}
+			return true
+		})
+		if seen[0] != 1 || seen[1] != 0 || seen[2] != 1 {
+			t.Fatalf("unexpected seen counts: %v", seen)
+		}
+		if v, ok := m.Load(0); !ok || v != 78 {
+			t.Fatalf("Load(0)=(%d, %t), want (78, true)", v, ok)
+		}
+		if got := (*funnelTable[float64, int])(loadPtr(&m.table)).mask + 1; got != m.minLen {
+			t.Fatalf("expected auto-shrink to minLen=%d, got %d", m.minLen, got)
+		}
+
+		// Early stop with deletion should still auto-shrink.
+		m.Grow(4096)
+		m.Store(1, 10)
+		calls := 0
+		m.computeRangeRemaining(old, 0, nil, func(e *MapEntry[float64, int]) bool {
+			calls++
+			e.Delete()
+			return false
+		})
+		if calls != 1 {
+			t.Fatalf("early stop calls=%d, want 1", calls)
+		}
+		if got := (*funnelTable[float64, int])(loadPtr(&m.table)).mask + 1; got != m.minLen {
+			t.Fatalf("early stop expected shrink to minLen=%d, got %d", m.minLen, got)
+		}
+
+		// After Clear, remaining scan must invoke zero callbacks.
+		m.Clear()
+		m.computeRangeRemaining(old, 0, nil, func(*MapEntry[float64, int]) bool {
+			t.Fatal("unexpected callback after Clear")
+			return false
+		})
+	})
+}
+
 func TestFunnelMapComputeRangeAutoShrink(t *testing.T) {
 	tableLen := func(m *FunnelMap[int, int]) uintptr {
 		return (*funnelTable[int, int])(loadPtr(&m.table)).mask + 1

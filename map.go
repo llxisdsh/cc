@@ -740,12 +740,13 @@ findLoop:
 				if cacheHash[K]() {
 					e := (*entryWithHash[K, V])(ePtr)
 					if e.hash == hash && e.key == *key {
-						it.entry.val, it.loaded = e.val, true
+						it.entry.key, it.entry.val, it.loaded = e.key, e.val, true
 						break findLoop
 					}
 				} else {
-					if (*entryNoHash[K, V])(ePtr).key == *key {
-						it.entry.val, it.loaded = (*entryNoHash[K, V])(ePtr).val, true
+					e := (*entryNoHash[K, V])(ePtr)
+					if e.key == *key {
+						it.entry.key, it.entry.val, it.loaded = e.key, e.val, true
 						break findLoop
 					}
 				}
@@ -797,9 +798,9 @@ findLoop:
 		// Update
 		var newEntry unsafe.Pointer
 		if cacheHash[K]() {
-			newEntry = unsafe.Pointer(&entryWithHash[K, V]{hash: hash, key: *key, val: it.entry.val})
+			newEntry = unsafe.Pointer(&entryWithHash[K, V]{hash: hash, key: it.entry.key, val: it.entry.val})
 		} else {
-			newEntry = unsafe.Pointer(&entryNoHash[K, V]{key: *key, val: it.entry.val})
+			newEntry = unsafe.Pointer(&entryNoHash[K, V]{key: it.entry.key, val: it.entry.val})
 		}
 		if it.loaded {
 			storePtr(lastB.At(j), newEntry)
@@ -990,8 +991,8 @@ func (m *Map[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 //   - After a resize or [Map.Rebuild], continues from the first unvisited
 //     root. A table change does not repeat callbacks for earlier roots.
 //   - Provides weakly consistent iteration: entries may be updated, added,
-//     or removed concurrently, and may or may not be observed. A NaN
-//     entry replaced after migration may be skipped.
+//     or removed concurrently, and may or may not be observed. A NaN key or
+//     a key containing NaN moved by a concurrent resize may be skipped.
 //   - With [WithAutoShrink], deletions on the current table may trigger one
 //     shrink after the scan. [MapRebuild.ComputeRange] skips this step.
 //
@@ -1146,9 +1147,9 @@ scan:
 				if old == nil {
 					continue
 				}
-				// copyBucket preserves the fingerprint, including for NaNs.
+				// copyBucket preserves the fingerprint.
 				tag := uint8(meta >> ((j & 7) << 3))
-				if !m.computeRangeRemainingEntry(old, i, tag, yield, &deletedFrom) {
+				if !m.computeRangeRemainingEntry(old, tag, yield, &deletedFrom) {
 					break scan
 				}
 			}
@@ -1162,28 +1163,8 @@ scan:
 	}
 }
 
-// NaN keys cannot be looked up by equality. Even across multiple resizes,
-// copyBucket preserves the low bits shared by every table down to minLen.
-func (t *mapTable) findRangePointer(old unsafe.Pointer, index, minLen uintptr, h2w uint64) *bucket {
-	for i := index & (minLen - 1); i <= t.mask; i += minLen {
-		root := t.buckets.At(i)
-		for b := root; ; b = (*bucket)(loadPtr(&b.next)) {
-			meta := loadUint64(&b.meta)
-			for marked := markZeroBytes(meta ^ h2w); marked != 0; marked &= marked - 1 {
-				if loadPtr(b.At(firstMarkedByteIndex(marked))) == old {
-					return root
-				}
-			}
-			if meta&opNextMask == 0 {
-				break
-			}
-		}
-	}
-	return nil
-}
-
 func (m *Map[K, V]) computeRangeRemainingEntry(
-	old unsafe.Pointer, index uintptr, tag uint8,
+	old unsafe.Pointer, tag uint8,
 	yield func(*MapEntry[K, V]) bool, deletedFrom **mapTable,
 ) bool {
 	var key *K
@@ -1194,12 +1175,14 @@ func (m *Map[K, V]) computeRangeRemainingEntry(
 	} else {
 		key = &(*entryNoHash[K, V])(old).key
 	}
-	byPointer := *key != *key
-	switch {
-	case m.intKey:
+	if *key != *key {
+		return true
+	}
+	var index uintptr
+	if m.intKey {
 		hash = intHash[K](noescape(unsafe.Pointer(key)))
 		index = hash / entriesPerBucket
-	case !byPointer:
+	} else {
 		if !cacheHash[K]() {
 			hash = m.keyHash(noescape(unsafe.Pointer(key)), m.seed)
 		}
@@ -1208,26 +1191,15 @@ func (m *Map[K, V]) computeRangeRemainingEntry(
 	h2w := broadcast(tag)
 retry:
 	table := (*mapTable)(loadPtr(&m.table))
-	var root *bucket
-	if byPointer {
-		root = table.findRangePointer(old, index, m.minLen, h2w)
-		if root == nil {
-			if loadPtr(&m.table) != unsafe.Pointer(table) {
-				goto retry
-			}
-			return true
+	root := table.buckets.At(index & table.mask)
+	// Avoid locking chains with no matching fingerprint after Clear or Delete.
+	for b := root; ; b = (*bucket)(loadPtr(&b.next)) {
+		meta := loadUint64(&b.meta)
+		if markZeroBytes(meta^h2w) != 0 {
+			break
 		}
-	} else {
-		root = table.buckets.At(index & table.mask)
-		// Avoid locking chains with no matching fingerprint after Clear or Delete.
-		for b := root; ; b = (*bucket)(loadPtr(&b.next)) {
-			meta := loadUint64(&b.meta)
-			if markZeroBytes(meta^h2w) != 0 {
-				break
-			}
-			if meta&opNextMask == 0 {
-				return true
-			}
+		if meta&opNextMask == 0 {
+			return true
 		}
 	}
 
@@ -1258,7 +1230,7 @@ retry:
 		marked := markZeroBytes(meta ^ h2w)
 		for ; marked != 0; marked &= marked - 1 {
 			ptr := *b.At(firstMarkedByteIndex(marked))
-			// Pointer identity also matches NaNs, which never compare equal.
+			// Fast path when the entry was not replaced concurrently.
 			if ptr == old {
 				break
 			}

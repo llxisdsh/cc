@@ -825,6 +825,192 @@ func TestV6MapToMap(t *testing.T) {
 	}
 }
 
+func TestV6MapComputeRangeReinsertedKey(t *testing.T) {
+	// Full buckets reuse a matching tombstone before probing further.
+	for _, useCompute := range []bool{false, true} {
+		m := NewV6Map[float64, int](WithKeyHasher(func(float64, uintptr) uintptr { return 0 }))
+		for k := range v6SlotsPerBucket {
+			m.Store(float64(k), k)
+		}
+		m.Delete(0)
+		key := math.Copysign(0, -1)
+		if useCompute {
+			m.Compute(key, func(e *MapEntry[float64, int]) { e.Update(42) })
+		} else {
+			m.Store(key, 42)
+		}
+		found := false
+		m.ComputeRange(func(e *MapEntry[float64, int]) bool {
+			if e.Key() == 0 {
+				found = math.Signbit(e.Key()) && e.Value() == 42
+			}
+			return true
+		})
+		if !found {
+			t.Errorf("useCompute=%t: missing reinserted (-0, 42)", useCompute)
+		}
+	}
+}
+
+func TestV6MapComputeRangeResizeProcessesRemainingOnce(t *testing.T) {
+	const n = 64
+	for _, mode := range []string{"grow", "shrink", "compact"} {
+		t.Run(mode, func(t *testing.T) {
+			m := NewV6Map[int, int](WithCapacity(512), WithKeyHasher(func(k int, _ uintptr) uintptr {
+				return uintptr(k%2) * 64 << h2Bits
+			}))
+			if mode == "shrink" {
+				m.Grow(4096)
+			}
+			for k := range n {
+				m.Store(k, k)
+			}
+			old := m.table.Load()
+			done := make(chan struct{})
+			helped := make(chan struct{})
+			calls := 0
+			m.ComputeRange(func(e *MapEntry[int, int]) bool {
+				calls++
+				e.Update(e.Value() + 1)
+				if calls == 1 {
+					go func() {
+						switch mode {
+						case "shrink":
+							m.Shrink()
+						case "compact":
+							m.tryResizeLen(old, old.bucketLen())
+						default:
+							m.Grow(4096)
+						}
+						close(done)
+					}()
+					waitForCondition(t, func() bool {
+						if mode == "shrink" {
+							return old.allocating.Load() != 0
+						}
+						if old.nextTable.Load() == nil {
+							return false
+						}
+						if old.copyIdx.Load() == 1 {
+							go func() {
+								m.helpResize(old)
+								close(helped)
+							}()
+							waitForCondition(t, func() bool { return old.copyIdx.Load() > 1 })
+						}
+						return old.buckets.At(64).state.Load()&v6FrozenMask != 0
+					})
+				}
+				return true
+			})
+			<-done
+			if mode != "shrink" {
+				<-helped
+			}
+			if calls != n {
+				t.Fatalf("mode=%s: calls=%d, want %d", mode, calls, n)
+			}
+			for k := range n {
+				if v, ok := m.Load(k); !ok || v != k+1 {
+					t.Fatalf("mode=%s: Load(%d)=(%d, %t), want (%d, true)", mode, k, v, ok, k+1)
+				}
+			}
+		})
+	}
+}
+
+func TestV6MapComputeRangeResumesAfterRebuild(t *testing.T) {
+	m := NewV6Map[int, int](WithKeyHasher(func(k int, _ uintptr) uintptr { return uintptr(k) << h2Bits }))
+	m.Store(0, 0)
+	m.Store(1, 0)
+	entered, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		m.ComputeRange(func(e *MapEntry[int, int]) bool {
+			if e.Key() == 0 && e.Value() == 0 {
+				close(entered)
+				<-resume
+			}
+			e.Update(e.Value() + 1)
+			return true
+		})
+		close(done)
+	}()
+	<-entered
+	m.Rebuild(func(r *MapRebuild[int, int]) {
+		rs := m.rs.Load()
+		close(resume)
+		waitForCondition(t, func() bool { return rs.latch.state.Load() >= latchOneWaiter })
+		r.Store(1, 41)
+	})
+	<-done
+	first, _ := m.Load(0)
+	second, _ := m.Load(1)
+	if first != 1 || second != 42 {
+		t.Fatalf("values after Rebuild = (%d, %d), want (1, 42)", first, second)
+	}
+}
+
+func TestV6MapComputeRangeRemainingDeleteClearAndAutoShrink(t *testing.T) {
+	m := NewV6Map[float64, int](WithAutoShrink(), WithKeyHasher(func(k float64, _ uintptr) uintptr {
+		return uintptr(int(k)+1) << h2Bits
+	}))
+	m.Store(0, 1)
+	m.Store(1, 2)
+	m.Store(2, 3)
+	m.Store(math.NaN(), 9)
+	old := m.table.Load()
+	m.Grow(2048)
+	m.Delete(1)
+	m.Delete(0)
+	m.Store(math.Copysign(0, -1), 77)
+
+	seen := map[float64]int{}
+	m.computeRangeRemaining(old, 0, func(e *MapEntry[float64, int]) bool {
+		if e.Key() == 0 && !math.Signbit(e.Key()) {
+			t.Fatalf("expected live -0 key, got +0")
+		}
+		seen[e.Key()]++
+		if e.Key() == 0 {
+			e.Update(78)
+		} else {
+			e.Delete()
+		}
+		return true
+	}, false, false)
+	if seen[0] != 1 || seen[1] != 0 || seen[2] != 1 {
+		t.Fatalf("unexpected seen counts: %v", seen)
+	}
+	if v, ok := m.Load(0); !ok || v != 78 {
+		t.Fatalf("Load(0)=(%d, %t), want (78, true)", v, ok)
+	}
+	if got := m.table.Load().bucketLen(); got != m.minLen {
+		t.Fatalf("expected auto-shrink to minLen=%d, got %d", m.minLen, got)
+	}
+
+	// Early stop with deletion should still auto-shrink.
+	m.Grow(2048)
+	m.Store(1, 10)
+	calls := 0
+	m.computeRangeRemaining(old, 0, func(e *MapEntry[float64, int]) bool {
+		calls++
+		e.Delete()
+		return false
+	}, false, false)
+	if calls != 1 {
+		t.Fatalf("early stop calls=%d, want 1", calls)
+	}
+	if got := m.table.Load().bucketLen(); got != m.minLen {
+		t.Fatalf("early stop expected shrink to minLen=%d, got %d", m.minLen, got)
+	}
+
+	// After Clear, remaining scan must invoke zero callbacks.
+	m.Clear()
+	m.computeRangeRemaining(old, 0, func(*MapEntry[float64, int]) bool {
+		t.Fatal("unexpected callback after Clear")
+		return false
+	}, false, false)
+}
+
 func TestV6MapComputeRange(t *testing.T) {
 	m := NewV6Map[int, int]()
 	const n = 64

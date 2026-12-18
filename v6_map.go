@@ -569,36 +569,44 @@ func (m *V6Map[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 //     and writers of that bucket spin until the window closes. Keep yield
 //     short and return normally to close the window. Do not call back into
 //     the same map from yield.
-//   - Cooperates with concurrent grow/shrink; if a resize is detected, it
-//     helps complete copying, then restarts on the latest table.
+//   - After a resize, compaction or [V6Map.Rebuild], continues from the first
+//     unvisited bucket. A table change does not replay earlier callbacks.
 //   - Provides weakly consistent iteration: entries may be updated, added,
-//     or removed concurrently, may or may not be observed, and may be
-//     observed more than once after an iteration restart.
+//     or removed concurrently, and may or may not be observed. A NaN key or
+//     a key containing NaN moved by a concurrent resize may be skipped.
 //   - With [WithAutoShrink], deletions on the current table may trigger one
 //     shrink after the scan. [MapRebuild.ComputeRange] skips this step.
 func (m *V6Map[K, V]) ComputeRange(yield func(e *MapEntry[K, V]) bool) {
-	m.computeRange(yield, false)
+	if table := m.table.Load(); table != nil {
+		m.computeRangeFrom(table, 0, false, yield, false)
+	}
 }
 
 func (m *V6Map[K, V]) computeRange(yield func(e *MapEntry[K, V]) bool, ignoreRebuildState bool) {
-restart:
-	table := m.table.Load()
-	if table == nil {
-		return
+	if table := m.table.Load(); table != nil {
+		m.computeRangeFrom(table, 0, false, yield, ignoreRebuildState)
 	}
-	// Only deletions on this table can trigger a shrink at the end.
-	deleted := false
+}
+
+func (m *V6Map[K, V]) computeRangeFrom(
+	table *v6Table[K, V],
+	start uintptr,
+	deleted bool,
+	yield func(e *MapEntry[K, V]) bool,
+	ignoreRebuildState bool,
+) {
 	it := MapEntry[K, V]{
 		loaded: true,
 	}
-	for i := uintptr(0); i <= table.mask; i++ {
+	for i := start; i <= table.mask; i++ {
 		if !ignoreRebuildState {
 			if rs := m.rs.Load(); rs != nil {
-				rs.latch.Wait()
-				goto restart
+				m.computeRangeAfterRebuild(table, i, deleted, rs, yield)
+				return
 			}
 			if newTable := m.table.Load(); table != newTable {
-				goto restart
+				m.computeRangeRemaining(table, i, yield, false, false)
+				return
 			}
 		}
 		b := table.buckets.At(i)
@@ -614,9 +622,9 @@ restart:
 			if status == v6Retry {
 				goto retryBucket
 			}
-			// v6Frozen: help finish the resize, restart on the latest table.
-			m.helpResize(table)
-			goto restart
+			// v6Frozen: help finish the resize, process remaining buckets.
+			m.computeRangeRemaining(table, i, yield, ignoreRebuildState, true)
+			return
 		}
 		newCtrl := ctrl
 		tombstoneAdds := uintptr(0)
@@ -665,6 +673,93 @@ restart:
 	}
 	if deleted && m.shrinkOn && !ignoreRebuildState {
 		m.shrinkIfNeeded(table)
+	}
+}
+
+//go:noinline
+func (m *V6Map[K, V]) computeRangeAfterRebuild(
+	table *v6Table[K, V],
+	start uintptr,
+	deleted bool,
+	rs *v6RebuildState,
+	yield func(e *MapEntry[K, V]) bool,
+) {
+	for {
+		rs.latch.Wait()
+		if rs = m.rs.Load(); rs == nil {
+			break
+		}
+	}
+	if m.table.Load() != table {
+		m.computeRangeRemaining(table, start, yield, false, false)
+		return
+	}
+	m.computeRangeFrom(table, start, deleted, yield, false)
+}
+
+// computeRangeRemaining walks the frozen remaining buckets of the retired
+// table, then applies yield through the current table.
+// Only deletions made on the replacement table can trigger a shrink at the end.
+//
+//go:noinline
+func (m *V6Map[K, V]) computeRangeRemaining(
+	old *v6Table[K, V],
+	start uintptr,
+	yield func(e *MapEntry[K, V]) bool,
+	ignoreRebuildState bool,
+	helpFirst bool,
+) {
+	if helpFirst {
+		m.helpResize(old)
+	}
+	if old.nextTable.Load() == nil {
+		return // Clear or an empty replacement.
+	}
+	flags := computeSkipIfNotFound
+	if ignoreRebuildState {
+		flags |= computeIgnoreHint
+	}
+	var deletedFrom, deletedOn *v6Table[K, V]
+	deleted := false
+	shouldContinue := true
+	fn := func(e *MapEntry[K, V]) {
+		if !e.Loaded() {
+			return
+		}
+		shouldContinue = yield(noEscape(e))
+		if e.op == deleteOp && m.shrinkOn {
+			deleted = true
+			deletedOn = m.table.Load()
+		}
+	}
+
+	for i := start; i <= old.mask; i++ {
+		ctrl := old.buckets.At(i).state.Load()
+		if ctrl&v6FrozenMask == 0 {
+			return // Clear discarded a resize before it finished.
+		}
+		for full := v6FullBits(ctrl); full != 0; full &= full - 1 {
+			lane := v6FirstMarkedLane(full)
+			key := old.entry(i, lane).ReadUnfenced().key
+			if key != key {
+				continue
+			}
+			m.computeEntry(noEscape(&key), fn, flags)
+			if deleted {
+				cur := m.table.Load()
+				if cur == deletedOn || (deletedOn != nil && cur.mask < deletedOn.mask) {
+					deletedFrom = cur
+				}
+				deleted = false
+			}
+			if !shouldContinue {
+				goto done
+			}
+		}
+	}
+done:
+	if deletedFrom != nil && !ignoreRebuildState {
+		m.shrinkIfNeeded(deletedFrom)
 	}
 }
 
@@ -1003,7 +1098,8 @@ func (m *V6Map[K, V]) storeIn(
 						}
 						return status, *new(V), false, false
 					}
-					slot.WriteUnfenced(v6Entry[K, V]{key: e.key, val: *val})
+					// Reinsertion owns the new key representation, even for +/-0.
+					slot.WriteUnfenced(v6Entry[K, V]{key: *key, val: *val})
 					ctrl = v6SetTag(ctrl, lane, tag)
 					v6EndWriteModified(b, ctrl)
 					table.size.Add(v6CntTombstones, ^uintptr(0))
@@ -1225,7 +1321,7 @@ func (m *V6Map[K, V]) computeIn(
 					return status, *new(V), false, false
 				}
 				it := MapEntry[K, V]{
-					entry:  entryNoHash[K, V]{key: *key, val: e.val},
+					entry:  entryNoHash[K, V](e),
 					loaded: true,
 				}
 				fn(noEscape(&it))
@@ -1316,7 +1412,7 @@ func (m *V6Map[K, V]) computeIn(
 						v6EndWriteUnchanged(b, ctrl)
 						return v6OK, *new(V), false, false
 					}
-					slot.WriteUnfenced(v6Entry[K, V]{key: e.key, val: it.entry.val})
+					slot.WriteUnfenced(v6Entry[K, V]{key: *key, val: it.entry.val})
 					ctrl = v6SetTag(ctrl, lane, tag)
 					v6EndWriteModified(b, ctrl)
 					table.size.Add(v6CntTombstones, ^uintptr(0))

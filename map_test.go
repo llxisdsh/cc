@@ -3324,7 +3324,7 @@ func TestMapComputeRangeResumesAfterRebuild(t *testing.T) {
 	}
 }
 
-func TestMapComputeRangeResizeHandlesNaNKeys(t *testing.T) {
+func TestMapComputeRangeResizeSkipsMovedNaNKeys(t *testing.T) {
 	const n = 64
 	m := NewMap[float64, int]()
 	for i := range n {
@@ -3332,9 +3332,14 @@ func TestMapComputeRangeResizeHandlesNaNKeys(t *testing.T) {
 	}
 
 	var resizeDone <-chan struct{}
+	seen := make([]bool, n)
 	calls := 0
 	m.ComputeRange(func(e *MapEntry[float64, int]) bool {
 		calls++
+		if seen[e.Value()] {
+			t.Fatalf("repeated NaN value %d", e.Value())
+		}
+		seen[e.Value()] = true
 		e.Delete()
 		if calls == 1 {
 			resizeDone = startMapRangeResize(t, m, func() { m.Grow(1024) })
@@ -3343,42 +3348,38 @@ func TestMapComputeRangeResizeHandlesNaNKeys(t *testing.T) {
 	})
 	<-resizeDone
 
-	if calls != n {
-		t.Fatalf("ComputeRange calls=%d, want %d", calls, n)
+	if calls == 0 || calls > n {
+		t.Fatalf("ComputeRange calls=%d, want 1..%d", calls, n)
 	}
+	// A subsequent scan without a concurrent resize removes all remaining NaNs.
+	m.ComputeRange(func(e *MapEntry[float64, int]) bool {
+		e.Delete()
+		return true
+	})
 	if got := m.Size(); got != 0 {
 		t.Fatalf("Size=%d, want 0", got)
 	}
 }
 
-func TestMapComputeRangeNaNAfterShrinkAndGrow(t *testing.T) {
-	const n = int(entriesPerBucket*2 + 1)
-	index := uintptr(minTableLen + 3)
-	m := NewMap[float64, int](WithKeyHasher(func(float64, uintptr) uintptr {
-		return index << h2Bits
-	}))
-	m.Grow(1024)
-	for i := range n {
-		m.Store(math.NaN(), i)
+func TestMapComputePreservesStoredKeyRepresentation(t *testing.T) {
+	m := NewMap[float64, int]()
+	m.Store(math.Copysign(0, -1), 1)
+	var seenNegZero bool
+	m.Compute(0, func(e *MapEntry[float64, int]) {
+		seenNegZero = e.Loaded() && math.Signbit(e.Key())
+		e.Update(2)
+	})
+	if !seenNegZero {
+		t.Fatal("Compute did not expose stored -0 key")
 	}
-	old := (*mapTable)(m.table)
-	m.Shrink()
-	index += minTableLen // Only the low bits survive a shrink and a new NaN hash.
-	m.Grow(2048)
-
-	seen := make([]bool, n)
-	m.computeRangeRemaining(old, 0, func(e *MapEntry[float64, int]) bool {
-		if seen[e.Value()] {
-			t.Errorf("repeated NaN value %d", e.Value())
-		}
-		seen[e.Value()] = true
-		e.Delete()
+	var keptNegZero bool
+	m.ComputeRange(func(e *MapEntry[float64, int]) bool {
+		keptNegZero = e.Key() == 0 && math.Signbit(e.Key()) && e.Value() == 2
 		return true
 	})
-	if slices.Contains(seen, false) || m.Size() != 0 {
-		t.Fatalf("seen %v, size %d", seen, m.Size())
+	if !keptNegZero {
+		t.Fatal("Compute Update did not preserve stored -0 key")
 	}
-	checkMapOverflowCount(t, m.stats(), 0, 2)
 }
 
 func TestMapComputeRangeResizeSkipsDeletedAndCleared(t *testing.T) {
