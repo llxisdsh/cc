@@ -1038,7 +1038,7 @@ func TestFunnelMapStoredKeyRepresentationAndShrinkCopy(t *testing.T) {
 		m := NewFunnelMap[int, int](
 			WithKeyHasher(func(k int, _ uintptr) uintptr {
 				hashCalls.Add(1)
-				return uintptr(k+1) * 0x9e3779b97f4a7c15
+				return uintptr(k+1) << h2Bits
 			}),
 		)
 		m.Grow(4096)
