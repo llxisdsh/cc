@@ -1057,3 +1057,15 @@ func TestFunnelMapStoredKeyRepresentationAndShrinkCopy(t *testing.T) {
 		}
 	})
 }
+
+func TestFunnelMapComputeRangeRemainingDefersShrink(t *testing.T) {
+	// Cover both inline and overflow deletes.
+	m := NewFunnelMap[int, int](WithAutoShrink(), WithCapacity(512),
+		WithKeyHasher(func(k int, _ uintptr) uintptr { return uintptr(k%8) << h2Bits }))
+	old := (*funnelTable[int, int])(loadPtr(&m.table))
+	testRemainingShrink(t, m, func() uintptr {
+		return (*funnelTable[int, int])(loadPtr(&m.table)).mask + 1
+	}, func(yield func(*MapEntry[int, int]) bool) {
+		m.computeRangeRemaining(old, 0, nil, yield)
+	})
+}

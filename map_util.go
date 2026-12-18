@@ -113,6 +113,7 @@ const (
 	computeSkipIfFound                             // fast path: skip lock if key found
 	computeSkipIfNotFound                          // fast path: skip lock if key not found
 	computeUsesValue                               // val is *V, not func(e *MapEntry[K, V])
+	computeSkipShrink                              // defer auto-shrink to caller (ComputeRange)
 )
 
 var maxProcs_ = uintptr(max(runtime.GOMAXPROCS(0), 1))

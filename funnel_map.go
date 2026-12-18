@@ -754,7 +754,7 @@ slowPath:
 			root.Unlock()
 			// Overflow deletes do not empty an inline bucket. Sample the
 			// skip list count, including the last overflow entry.
-			if m.shrinkOn && table.mask >= m.minLen && table.overflow.Size()&shrinkCheckMask == 0 {
+			if m.shrinkOn && flags&computeSkipShrink == 0 && table.mask >= m.minLen && table.overflow.Size()&shrinkCheckMask == 0 {
 				m.shrinkIfNeeded(table, automaticResize)
 			}
 			return retV, it.loaded
@@ -765,7 +765,7 @@ slowPath:
 		root.UnlockWithMeta(newMeta)
 		table.size.Add(0, ^uintptr(0))
 
-		if m.shrinkOn && newMeta&metaDataMask == metaEmpty && table.mask >= m.minLen {
+		if m.shrinkOn && flags&computeSkipShrink == 0 && newMeta&metaDataMask == metaEmpty && table.mask >= m.minLen {
 			m.shrinkIfNeeded(table, automaticResize)
 		}
 		return retV, it.loaded
@@ -1041,7 +1041,7 @@ func (m *FunnelMap[K, V]) computeRangeRemaining(
 	node *skipNode[K, V],
 	yield func(e *MapEntry[K, V]) bool,
 ) {
-	var deletedFrom, deletedOn *funnelTable[K, V]
+	var table *funnelTable[K, V]
 	deleted := false
 	shouldContinue := true
 	fn := func(e *MapEntry[K, V]) {
@@ -1049,9 +1049,8 @@ func (m *FunnelMap[K, V]) computeRangeRemaining(
 			return
 		}
 		shouldContinue = yield(noEscape(e))
-		if e.op == deleteOp && m.shrinkOn {
+		if e.op == deleteOp {
 			deleted = true
-			deletedOn = (*funnelTable[K, V])(loadPtr(&m.table))
 		}
 	}
 
@@ -1059,14 +1058,14 @@ func (m *FunnelMap[K, V]) computeRangeRemaining(
 		if *keyPtr != *keyPtr {
 			return true
 		}
-		m.compute(keyPtr, nil, fn, computeSkipIfNotFound)
-		if deleted {
-			cur := (*funnelTable[K, V])(loadPtr(&m.table))
-			if cur == deletedOn || (deletedOn != nil && cur.mask < deletedOn.mask) {
-				deletedFrom = cur
+		// Clear can replace the table during yield. Only shrink if the
+		// table observed before lookup is still current at the end.
+		if m.shrinkOn {
+			if cur := (*funnelTable[K, V])(loadPtr(&m.table)); cur != table {
+				table, deleted = cur, false
 			}
-			deleted = false
 		}
+		m.compute(keyPtr, nil, fn, computeSkipIfNotFound|computeSkipShrink)
 		return shouldContinue
 	}
 
@@ -1075,9 +1074,6 @@ func (m *FunnelMap[K, V]) computeRangeRemaining(
 		meta := loadUint64(&b.meta)
 		if meta&fMetaMask == 0 {
 			continue
-		}
-		if deletedFrom != nil && loadPtr(&m.table) != unsafe.Pointer(deletedFrom) {
-			deletedFrom = nil
 		}
 		for marked := meta & fMetaMask; marked != 0; marked &= marked - 1 {
 			j := firstMarkedByteIndex(marked)
@@ -1105,17 +1101,14 @@ func (m *FunnelMap[K, V]) computeRangeRemaining(
 		if !node.hasFlags(skipFlagLinked|skipFlagMarked, skipFlagLinked) {
 			continue
 		}
-		if deletedFrom != nil && loadPtr(&m.table) != unsafe.Pointer(deletedFrom) {
-			deletedFrom = nil
-		}
 		key := node.key
 		if !apply(noEscape(&key)) {
 			break
 		}
 	}
 done:
-	if deletedFrom != nil {
-		m.shrinkIfNeeded(deletedFrom, automaticShrinkFit)
+	if deleted && table != nil {
+		m.shrinkIfNeeded(table, automaticShrinkFit)
 	}
 }
 

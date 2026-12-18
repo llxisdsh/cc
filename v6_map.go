@@ -469,6 +469,9 @@ func (m *V6Map[K, V]) computeEntry(
 			}
 			return actual, loaded
 		case v6Full:
+			if flags&computeSkipIfNotFound != 0 {
+				return *new(V), false
+			}
 			table = m.tryResize(table, probeLimitReached)
 		case v6Frozen:
 			table = m.helpResize(table)
@@ -577,36 +580,53 @@ func (m *V6Map[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 //   - With [WithAutoShrink], deletions on the current table may trigger one
 //     shrink after the scan. [MapRebuild.ComputeRange] skips this step.
 func (m *V6Map[K, V]) ComputeRange(yield func(e *MapEntry[K, V]) bool) {
-	if table := m.table.Load(); table != nil {
-		m.computeRangeFrom(table, 0, false, yield, false)
-	}
+	m.computeRange(yield, false)
 }
 
 func (m *V6Map[K, V]) computeRange(yield func(e *MapEntry[K, V]) bool, ignoreRebuildState bool) {
-	if table := m.table.Load(); table != nil {
-		m.computeRangeFrom(table, 0, false, yield, ignoreRebuildState)
+	table := m.table.Load()
+	if table == nil {
+		return
+	}
+	var start uintptr
+	deleted := false
+	for {
+		next, rs, didDelete := m.computeRangeFrom(table, start, yield, ignoreRebuildState)
+		deleted = deleted || didDelete
+		if rs != nil {
+			rs.latch.Wait()
+			start = next
+			continue
+		}
+		if next <= table.mask {
+			// A frozen bucket on the current table still needs help copying.
+			m.computeRangeRemaining(table, next, yield, ignoreRebuildState, m.table.Load() == table)
+		} else if deleted && m.shrinkOn && !ignoreRebuildState {
+			m.shrinkIfNeeded(table)
+		}
+		return
 	}
 }
 
+// Return the first unvisited bucket, or the table length on completion
+// (including early stop). Only a blocking Rebuild resumes this scan.
 func (m *V6Map[K, V]) computeRangeFrom(
 	table *v6Table[K, V],
 	start uintptr,
-	deleted bool,
 	yield func(e *MapEntry[K, V]) bool,
 	ignoreRebuildState bool,
-) {
+) (uintptr, *v6RebuildState, bool) {
 	it := MapEntry[K, V]{
 		loaded: true,
 	}
+	deleted := false
 	for i := start; i <= table.mask; i++ {
 		if !ignoreRebuildState {
 			if rs := m.rs.Load(); rs != nil {
-				m.computeRangeAfterRebuild(table, i, deleted, rs, yield)
-				return
+				return i, rs, deleted
 			}
-			if newTable := m.table.Load(); table != newTable {
-				m.computeRangeRemaining(table, i, yield, false, false)
-				return
+			if m.table.Load() != table {
+				return i, nil, deleted
 			}
 		}
 		b := table.buckets.At(i)
@@ -622,9 +642,7 @@ func (m *V6Map[K, V]) computeRangeFrom(
 			if status == v6Retry {
 				goto retryBucket
 			}
-			// v6Frozen: help finish the resize, process remaining buckets.
-			m.computeRangeRemaining(table, i, yield, ignoreRebuildState, true)
-			return
+			return i, nil, deleted
 		}
 		newCtrl := ctrl
 		tombstoneAdds := uintptr(0)
@@ -671,30 +689,7 @@ func (m *V6Map[K, V]) computeRangeFrom(
 			break
 		}
 	}
-	if deleted && m.shrinkOn && !ignoreRebuildState {
-		m.shrinkIfNeeded(table)
-	}
-}
-
-//go:noinline
-func (m *V6Map[K, V]) computeRangeAfterRebuild(
-	table *v6Table[K, V],
-	start uintptr,
-	deleted bool,
-	rs *v6RebuildState,
-	yield func(e *MapEntry[K, V]) bool,
-) {
-	for {
-		rs.latch.Wait()
-		if rs = m.rs.Load(); rs == nil {
-			break
-		}
-	}
-	if m.table.Load() != table {
-		m.computeRangeRemaining(table, start, yield, false, false)
-		return
-	}
-	m.computeRangeFrom(table, start, deleted, yield, false)
+	return table.bucketLen(), nil, deleted
 }
 
 // computeRangeRemaining walks the frozen remaining buckets of the retired
@@ -715,11 +710,11 @@ func (m *V6Map[K, V]) computeRangeRemaining(
 	if old.nextTable.Load() == nil {
 		return // Clear or an empty replacement.
 	}
-	flags := computeSkipIfNotFound
+	flags := computeSkipIfNotFound | computeSkipShrink
 	if ignoreRebuildState {
 		flags |= computeIgnoreHint
 	}
-	var deletedFrom, deletedOn *v6Table[K, V]
+	var table *v6Table[K, V]
 	deleted := false
 	shouldContinue := true
 	fn := func(e *MapEntry[K, V]) {
@@ -727,9 +722,8 @@ func (m *V6Map[K, V]) computeRangeRemaining(
 			return
 		}
 		shouldContinue = yield(noEscape(e))
-		if e.op == deleteOp && m.shrinkOn {
+		if e.op == deleteOp {
 			deleted = true
-			deletedOn = m.table.Load()
 		}
 	}
 
@@ -738,31 +732,28 @@ func (m *V6Map[K, V]) computeRangeRemaining(
 		if ctrl&v6FrozenMask == 0 {
 			return // Clear discarded a resize before it finished.
 		}
-		if deletedFrom != nil && m.table.Load() != deletedFrom {
-			deletedFrom = nil
-		}
 		for full := v6FullBits(ctrl); full != 0; full &= full - 1 {
 			lane := v6FirstMarkedLane(full)
 			key := old.entry(i, lane).ReadUnfenced().key
 			if key != key {
 				continue
 			}
-			m.computeEntry(noEscape(&key), fn, flags)
-			if deleted {
-				cur := m.table.Load()
-				if cur == deletedOn || (deletedOn != nil && cur.mask < deletedOn.mask) {
-					deletedFrom = cur
+			// Clear can replace the table during yield. Only shrink if the
+			// table observed before lookup is still current at the end.
+			if m.shrinkOn {
+				if cur := m.table.Load(); cur != table {
+					table, deleted = cur, false
 				}
-				deleted = false
 			}
+			m.computeEntry(noEscape(&key), fn, flags)
 			if !shouldContinue {
 				goto done
 			}
 		}
 	}
 done:
-	if deletedFrom != nil && !ignoreRebuildState {
-		m.shrinkIfNeeded(deletedFrom)
+	if deleted && table != nil && !ignoreRebuildState {
+		m.shrinkIfNeeded(table)
 	}
 }
 
@@ -1343,7 +1334,7 @@ func (m *V6Map[K, V]) computeIn(
 					ctrl = v6SetTag(ctrl, lane, v6TagDeleted)
 					v6EndWriteModified(b, ctrl)
 					local := table.size.Add(v6CntTombstones, 1)
-					if m.shrinkOn && table.mask >= m.minLen && probeShrinkSample(local, &table.size) {
+					if m.shrinkOn && flags&computeSkipShrink == 0 && table.mask >= m.minLen && probeShrinkSample(local, &table.size) {
 						m.shrinkIfNeeded(table)
 					}
 					return v6OK, ret, true, false

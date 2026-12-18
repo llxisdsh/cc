@@ -4503,6 +4503,67 @@ func TestMapComputeRangeAutoShrink(t *testing.T) {
 	})
 }
 
+func TestMapComputeRangeRemainingDefersShrink(t *testing.T) {
+	m := NewMap[int, int](WithAutoShrink(), WithCapacity(512))
+	old := (*mapTable)(loadPtr(&m.table))
+	testRemainingShrink(t, m, func() uintptr {
+		return (*mapTable)(loadPtr(&m.table)).mask + 1
+	}, func(yield func(*MapEntry[int, int]) bool) {
+		m.computeRangeRemaining(old, 0, yield)
+	})
+}
+
+func testRemainingShrink(t *testing.T, m interface {
+	Store(int, int)
+	Load(int) (int, bool)
+	Grow(int)
+	Clear()
+	Size() int
+}, buckets func() uintptr, remaining func(func(*MapEntry[int, int]) bool),
+) {
+	t.Helper()
+	floor := buckets()
+	for k := range 120 {
+		m.Store(k, k)
+	}
+	m.Grow(65536)
+	grown := buckets()
+	if grown <= floor {
+		t.Fatal("test table did not grow")
+	}
+	remaining(func(e *MapEntry[int, int]) bool {
+		if buckets() != grown {
+			t.Error("table shrank before the scan finished")
+			return false
+		}
+		e.Delete()
+		return true
+	})
+	if buckets() != floor || m.Size() != 0 {
+		t.Fatalf("after scan: size=%d buckets=%d, want 0 and %d", m.Size(), buckets(), floor)
+	}
+
+	// Clear replaces the table while the callback still owns the old bucket.
+	m.Store(0, 0)
+	var reserved uintptr
+	remaining(func(e *MapEntry[int, int]) bool {
+		e.Delete()
+		done := make(chan struct{})
+		go func() {
+			m.Clear()
+			m.Grow(4096)
+			m.Store(0, 42)
+			close(done)
+		}()
+		<-done
+		reserved = buckets()
+		return false
+	})
+	if v, ok := m.Load(0); !ok || v != 42 || reserved <= floor || buckets() != reserved {
+		t.Fatalf("after Clear and Grow: Load(0)=(%d, %t), buckets=%d, reserved=%d", v, ok, buckets(), reserved)
+	}
+}
+
 func TestMapResize_CounterLenLimit(t *testing.T) {
 	const numEntries = 1_000_000
 	m := NewMap[string, string]()

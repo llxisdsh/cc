@@ -1873,3 +1873,109 @@ func TestV6MapCompareWithInterfaceValues(t *testing.T) {
 		return NewV6Map[int, any](opts...)
 	})
 }
+
+func TestV6MapComputeRangeRemainingDefersShrink(t *testing.T) {
+	// Keep tombstone sampling on one stripe.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	m := NewV6Map[int, int](WithAutoShrink(), WithCapacity(512))
+	old := m.table.Load()
+	testRemainingShrink(t, m, func() uintptr { return m.table.Load().bucketLen() },
+		func(yield func(*MapEntry[int, int]) bool) {
+			m.computeRangeRemaining(old, 0, yield, false, false)
+		})
+}
+
+func TestV6MapComputeRangeRepeatedRebuildStackBounded(t *testing.T) {
+	const n = 128
+	m := NewV6Map[int, int](
+		WithCapacity(n*v6SlotsPerBucket),
+		WithKeyHasher(func(k int, _ uintptr) uintptr { return uintptr(k) << h2Bits }),
+	)
+	for i := range n {
+		m.Store(i, i)
+	}
+
+	// One key per bucket. Release each Rebuild only once the scan is waiting.
+	states := make(chan *v6RebuildState)
+	var calls, firstDepth, maxDepth int
+	go func() {
+		defer close(states)
+		var pcs [512]uintptr
+		m.ComputeRange(func(e *MapEntry[int, int]) bool {
+			if e.Key() != calls {
+				t.Errorf("after %d rebuilds: visited key %d, want %d", calls, e.Key(), calls)
+				return false
+			}
+			depth := runtime.Callers(0, pcs[:])
+			if calls == 0 {
+				firstDepth = depth
+			}
+			maxDepth = max(maxDepth, depth)
+			calls++
+			if calls < n {
+				states <- m.beginRebuild()
+			}
+			return true
+		})
+	}()
+	for rs := range states {
+		if rs == nil {
+			t.Fatal("failed to start Rebuild")
+		}
+		waitForCondition(t, func() bool { return rs.latch.state.Load() >= latchOneWaiter })
+		m.endRebuild(rs)
+	}
+	if calls != n || maxDepth > firstDepth+2 {
+		t.Fatalf("calls=%d, stack depth first=%d max=%d", calls, firstDepth, maxDepth)
+	}
+}
+
+func TestV6MapSkipIfNotFoundDoesNotResizeOnFullProbe(t *testing.T) {
+	// Place all keys at bucket 0 so the first probeLimit buckets become full
+	// without triggering a resize (total entries stay well below growCap).
+	m := NewV6Map[int, int](
+		WithCapacity(4096),
+		WithKeyHasher(func(k int, _ uintptr) uintptr {
+			return uintptr(k%127) & 0x7f // all hash to start bucket 0
+		}),
+	)
+	table := m.table.Load()
+	probeLimit := table.probeLimit
+	fillCount := int(probeLimit) * v6SlotsPerBucket
+	for k := range fillCount {
+		m.Store(k, k)
+	}
+	if m.table.Load() != table {
+		t.Fatalf("setup unexpectedly resized table before test")
+	}
+
+	// Missing key hashes to bucket 0 and exhausts probeLimit full buckets.
+	missingKey := fillCount + 100
+	if m.CompareAndSwap(missingKey, 0, 1) {
+		t.Fatal("CompareAndSwap unexpectedly matched missing key")
+	}
+	if m.table.Load() != table || table.probeLimit != probeLimit {
+		t.Fatal("CompareAndSwap on missing key triggered table resize")
+	}
+	if m.CompareAndDelete(missingKey, 0) {
+		t.Fatal("CompareAndDelete unexpectedly matched missing key")
+	}
+	if m.table.Load() != table || table.probeLimit != probeLimit {
+		t.Fatal("CompareAndDelete on missing key triggered table resize")
+	}
+
+	// Simulate computeRangeRemaining looking up an already-deleted key from an
+	// old frozen table when the live table's probe window is full.
+	old := newV6Table[int, int](v6MinBuckets)
+	old.entry(0, 0).WriteUnfenced(v6Entry[int, int]{key: missingKey, val: 1})
+	old.buckets.At(0).state.Store(v6SetTag(v6FrozenMask, 0, uint8(0x80|missingKey%127)))
+	old.nextTable.Store(table)
+
+	m.computeRangeRemaining(old, 0, func(*MapEntry[int, int]) bool {
+		t.Fatal("unexpected callback for missing key")
+		return false
+	}, false, false)
+	if m.table.Load() != table || table.probeLimit != probeLimit {
+		t.Fatal("computeRangeRemaining on missing key triggered table resize")
+	}
+}
