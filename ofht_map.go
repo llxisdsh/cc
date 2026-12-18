@@ -479,21 +479,23 @@ func (m *OFHTMap[K, V]) Range(yield func(K, V) bool) {
 	for i := uintptr(0); i <= table.mask; i++ {
 		slot := table.slots.At(i)
 	retry:
-		for {
-			ctrl := slot.ctrl.Load()
-			if ofhtCtrlState(ctrl) != ofhtStateFull {
-				break
-			}
-			k := slot.key.ReadUnfenced()
-			v := slot.val.ReadUnfenced()
-			ctrl2 := slot.ctrl.Load()
-			if ctrl != ctrl2 {
-				continue retry
-			}
-			if !yield(k, v) {
-				return
-			}
-			break
+		ctrl := slot.ctrl.Load()
+		state := ofhtCtrlState(ctrl)
+		// Empty (0) and Deleted (2) clear bit 0; Full (1) and Busy (3) set it.
+		if state&ofhtStateFull == 0 {
+			continue
+		}
+		if state == ofhtStateBusy {
+			goto retry
+		}
+		k := slot.key.ReadUnfenced()
+		v := slot.val.ReadUnfenced()
+		ctrl2 := slot.ctrl.Load()
+		if ctrl != ctrl2 {
+			goto retry
+		}
+		if !yield(k, v) {
+			return
 		}
 	}
 }
@@ -619,6 +621,8 @@ func (m *OFHTMap[K, V]) storeInto(
 				probe--
 				continue
 			}
+			// Reinsertion owns the new key representation, even for +/-0.
+			slot.key.WriteUnfenced(*key)
 			slot.val.WriteUnfenced(*val)
 			slot.ctrl.Store(ofhtCtrlInsert(busyCtrl, h))
 			table.size.Add(ofhtCntTombstones, ^uintptr(0))

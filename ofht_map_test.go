@@ -3,9 +3,11 @@
 package cc
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -618,4 +620,107 @@ func TestOFHTMapCompareWithInterfaceValues(t *testing.T) {
 	testCompareCustomEqualOnce(t, func(opts ...func(*MapConfig)) interfaceComparableMap[any] {
 		return NewOFHTMap[int, any](opts...)
 	})
+}
+
+func TestOFHTMapRangeWaitsForBusySlot(t *testing.T) {
+	m := NewOFHTMap[int, int](WithCapacity(128))
+	m.Store(42, 1)
+
+	table := m.table.Load()
+	var target *ofhtSlot[int, int]
+	var origCtrl uint64
+	for i := range table.mask + 1 {
+		slot := table.slots.At(i)
+		ctrl := slot.ctrl.Load()
+		if ofhtCtrlState(ctrl) == ofhtStateFull {
+			target = slot
+			origCtrl = ctrl
+			break
+		}
+	}
+	if target == nil {
+		t.Fatal("could not locate stored slot")
+	}
+
+	// Simulate an in-flight update holding the slot in ofhtStateBusy.
+	busyCtrl := (origCtrl &^ ofhtStateMask) | ofhtStateBusy
+	if !target.ctrl.CompareAndSwap(origCtrl, busyCtrl) {
+		t.Fatal("failed to mark slot busy")
+	}
+
+	started := make(chan struct{})
+	done := make(chan bool, 1)
+	go func() {
+		close(started)
+		found := false
+		m.Range(func(k, v int) bool {
+			if k == 42 && v == 2 {
+				found = true
+			}
+			return true
+		})
+		done <- found
+	}()
+
+	<-started
+	time.Sleep(time.Millisecond)
+	target.val.WriteUnfenced(2)
+	target.ctrl.Store(ofhtCtrlUpdate(busyCtrl))
+	if !<-done {
+		t.Fatal("Range skipped slot that was concurrently in ofhtStateBusy")
+	}
+
+	// Concurrent Store + Range stress: an always-present key must never vanish.
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 3; !stop.Load(); i++ {
+			m.Store(42, i)
+		}
+	}()
+	for range 200 {
+		seen := false
+		m.Range(func(k, _ int) bool {
+			if k == 42 {
+				seen = true
+				return false
+			}
+			return true
+		})
+		if !seen {
+			stop.Store(true)
+			wg.Wait()
+			t.Fatal("Range missed an always-present key during concurrent Store")
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+}
+
+func TestOFHTMapSignedZeroKeyRepresentation(t *testing.T) {
+	m := NewOFHTMap[float64, int](WithCapacity(128))
+	m.Store(0, 1)
+	m.Delete(0)
+	// Revive same-key tombstone with -0.0; reinsertion owns the new sign bit.
+	m.Store(math.Copysign(0, -1), 2)
+	// Updates with +0.0 must preserve the stored -0.0 representation.
+	m.Store(0, 3)
+	if prev, ok := m.LoadAndUpdate(0, 4); !ok || prev != 3 {
+		t.Fatalf("LoadAndUpdate=(%d, %t), want (3, true)", prev, ok)
+	}
+	if !m.CompareAndSwap(0, 4, 5) {
+		t.Fatal("CompareAndSwap failed")
+	}
+	var keptNegZero bool
+	m.Range(func(k float64, v int) bool {
+		if k == 0 {
+			keptNegZero = math.Signbit(k) && v == 5
+		}
+		return true
+	})
+	if !keptNegZero {
+		t.Fatal("OFHTMap did not preserve -0 key across tombstone revival and updates")
+	}
 }
