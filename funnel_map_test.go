@@ -985,3 +985,75 @@ func TestFunnelMapCompareWithInterfaceValues(t *testing.T) {
 		return NewFunnelMap[int, any](opts...)
 	})
 }
+
+func TestFunnelMapStoredKeyRepresentationAndShrinkCopy(t *testing.T) {
+	t.Run("inlineAndOverflowSignedZero", func(t *testing.T) {
+		m := NewFunnelMap[float64, int](
+			WithCapacity(32),
+			WithKeyHasher(func(float64, uintptr) uintptr { return 0 }),
+		)
+		// Inline key: Store and Compute updates must preserve stored -0.0.
+		m.Store(math.Copysign(0, -1), 1)
+		m.Store(0, 2)
+		var inlineKept bool
+		m.Range(func(k float64, v int) bool {
+			if k == 0 {
+				inlineKept = math.Signbit(k) && v == 2
+			}
+			return true
+		})
+		if !inlineKept {
+			t.Fatal("inline Store update did not preserve stored -0 key")
+		}
+
+		// Fill inline bucket so the next key lands in the overflow skip list.
+		m.Delete(0)
+		for i := 1; i <= int(fEntriesPerBucket); i++ {
+			m.Store(float64(i), i)
+		}
+		m.Store(math.Copysign(0, -1), 10)
+		m.Store(0, 20)
+		var seenNegZero bool
+		actual, loaded := m.Compute(0, func(e *MapEntry[float64, int]) {
+			seenNegZero = e.Loaded() && e.Key() == 0 && math.Signbit(e.Key()) && e.Value() == 20
+			e.Update(30)
+		})
+		if !loaded || actual != 30 || !seenNegZero {
+			t.Fatalf("overflow Compute=(%d, %t, seenNegZero=%t), want (30, true, true)", actual, loaded, seenNegZero)
+		}
+		var overflowKept bool
+		m.Range(func(k float64, v int) bool {
+			if k == 0 {
+				overflowKept = math.Signbit(k) && v == 30
+			}
+			return true
+		})
+		if !overflowKept {
+			t.Fatal("overflow Compute update did not preserve stored -0 key")
+		}
+	})
+
+	t.Run("shrinkSkipsKeyRehash", func(t *testing.T) {
+		var hashCalls atomic.Int64
+		m := NewFunnelMap[int, int](
+			WithKeyHasher(func(k int, _ uintptr) uintptr {
+				hashCalls.Add(1)
+				return uintptr(k+1) * 0x9e3779b97f4a7c15
+			}),
+		)
+		m.Grow(4096)
+		for i := range 32 {
+			m.Store(i, i)
+		}
+		before := hashCalls.Load()
+		m.Shrink()
+		if got := hashCalls.Load() - before; got != 0 {
+			t.Fatalf("Shrink rehashed inline entries %d times, want 0", got)
+		}
+		for i := range 32 {
+			if v, ok := m.Load(i); !ok || v != i {
+				t.Fatalf("Load(%d)=(%d, %t), want (%d, true)", i, v, ok, i)
+			}
+		}
+	})
+}

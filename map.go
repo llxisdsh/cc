@@ -347,16 +347,6 @@ slowPath:
 		emptyB *bucket
 		emptyI uintptr
 	)
-	// Build the replacement entry after resize/table validation. Moving this
-	// before the bucket lock can shorten the critical section for distributed
-	// writers, but it also front-loads allocation pressure on hot buckets and
-	// retry paths; benchmarks showed that tradeoff is not a stable win.
-	var newEntry unsafe.Pointer
-	if cacheHash[K]() {
-		newEntry = unsafe.Pointer(&entryWithHash[K, V]{hash: hash, key: key, val: value})
-	} else {
-		newEntry = unsafe.Pointer(&entryNoHash[K, V]{key: key, val: value})
-	}
 	lastB := root
 	for {
 		meta := loadUint64Fast(&lastB.meta)
@@ -364,17 +354,18 @@ slowPath:
 			j := firstMarkedByteIndex(marked)
 			ePtr := *lastB.At(j)
 			if ePtr != nil {
-				// Update
+				// Update while preserving the stored key representation (e.g. +/-0).
 				if cacheHash[K]() {
 					e := (*entryWithHash[K, V])(ePtr)
 					if e.hash == hash && e.key == key {
-						storePtr(lastB.At(j), newEntry)
+						storePtr(lastB.At(j), unsafe.Pointer(&entryWithHash[K, V]{hash: hash, key: e.key, val: value}))
 						root.Unlock()
 						return
 					}
 				} else {
-					if (*entryNoHash[K, V])(ePtr).key == key {
-						storePtr(lastB.At(j), newEntry)
+					e := (*entryNoHash[K, V])(ePtr)
+					if e.key == key {
+						storePtr(lastB.At(j), unsafe.Pointer(&entryNoHash[K, V]{key: e.key, val: value}))
 						root.Unlock()
 						return
 					}
@@ -390,6 +381,13 @@ slowPath:
 			break
 		}
 		lastB = (*bucket)(lastB.next)
+	}
+
+	var newEntry unsafe.Pointer
+	if cacheHash[K]() {
+		newEntry = unsafe.Pointer(&entryWithHash[K, V]{hash: hash, key: key, val: value})
+	} else {
+		newEntry = unsafe.Pointer(&entryNoHash[K, V]{key: key, val: value})
 	}
 
 	if emptyB == nil {

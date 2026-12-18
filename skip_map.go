@@ -336,6 +336,31 @@ func (s *SkipMap[K, V]) Load(key K) (value V, ok bool) {
 	return *new(V), false
 }
 
+// loadNode returns the live node for key so FunnelMap.compute can preserve the
+// stored key representation and update its value without a second search.
+func (s *SkipMap[K, V]) loadNode(key K) *skipNode[K, V] {
+	curr := s.loadHead()
+	if curr == nil {
+		return nil
+	}
+	top := int(loadUintptr(&s.topLevel)) - 1
+	for i := top; i >= 0; i-- {
+		nex := curr.next(i)
+		for nex != nil && cmp.Less(nex.key, key) {
+			curr = nex
+			nex = curr.next(i)
+		}
+
+		if nex != nil && nex.key == key {
+			if nex.hasFlags(skipFlagLinked|skipFlagMarked, skipFlagLinked) {
+				return nex
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
 // Delete eliminates a mapping without returning it.
 func (s *SkipMap[K, V]) Delete(key K) {
 	s.LoadAndDelete(key)

@@ -292,15 +292,16 @@ slowPath:
 				e := (*entryWithHash[K, V])(ePtr)
 				if e.hash == hash && e.key == key {
 					// Update
-					newEntry := unsafe.Pointer(&entryWithHash[K, V]{hash: hash, key: key, val: value})
+					newEntry := unsafe.Pointer(&entryWithHash[K, V]{hash: hash, key: e.key, val: value})
 					storePtr(root.At(j), newEntry)
 					root.Unlock()
 					return
 				}
 			} else {
-				if (*entryNoHash[K, V])(ePtr).key == key {
+				e := (*entryNoHash[K, V])(ePtr)
+				if e.key == key {
 					// Update
-					newEntry := unsafe.Pointer(&entryNoHash[K, V]{key: key, val: value})
+					newEntry := unsafe.Pointer(&entryNoHash[K, V]{key: e.key, val: value})
 					storePtr(root.At(j), newEntry)
 					root.Unlock()
 					return
@@ -651,12 +652,12 @@ slowPath:
 			}
 		}
 	}
-	var overflow bool
+	var overflowNode *skipNode[K, V]
 	if !it.loaded {
 		if meta&opNextMask != 0 {
-			if v, ok := table.overflow.Load(*key); ok {
-				it.entry.val, it.loaded = v, true
-				overflow = true
+			if node := table.overflow.loadNode(*key); node != nil {
+				it.entry.key, it.entry.val, it.loaded = node.key, node.loadVal(), true
+				overflowNode = node
 			}
 		}
 	}
@@ -694,8 +695,8 @@ slowPath:
 	switch it.op {
 	case updateOp:
 		if it.loaded {
-			if overflow {
-				table.overflow.Store(*key, it.entry.val)
+			if overflowNode != nil {
+				overflowNode.storeVal(it.entry.val)
 				root.Unlock()
 				return retV, it.loaded
 			}
@@ -748,7 +749,7 @@ slowPath:
 			root.Unlock()
 			return retV, it.loaded
 		}
-		if overflow {
+		if overflowNode != nil {
 			table.overflow.Delete(*key)
 			root.Unlock()
 			// Overflow deletes do not empty an inline bucket. Sample the
@@ -1071,7 +1072,14 @@ func (m *FunnelMap[K, V]) computeRangeRemaining(
 
 	for i := start; i <= old.mask; i++ {
 		b := old.buckets.At(i)
-		for marked := loadUint64(&b.meta) & fMetaMask; marked != 0; marked &= marked - 1 {
+		meta := loadUint64(&b.meta)
+		if meta&fMetaMask == 0 {
+			continue
+		}
+		if deletedFrom != nil && loadPtr(&m.table) != unsafe.Pointer(deletedFrom) {
+			deletedFrom = nil
+		}
+		for marked := meta & fMetaMask; marked != 0; marked &= marked - 1 {
 			j := firstMarkedByteIndex(marked)
 			ptr := loadPtr(b.At(j))
 			if ptr == nil {
@@ -1096,6 +1104,9 @@ func (m *FunnelMap[K, V]) computeRangeRemaining(
 	for ; node != nil; node = node.next(0) {
 		if !node.hasFlags(skipFlagLinked|skipFlagMarked, skipFlagLinked) {
 			continue
+		}
+		if deletedFrom != nil && loadPtr(&m.table) != unsafe.Pointer(deletedFrom) {
+			deletedFrom = nil
 		}
 		key := node.key
 		if !apply(noEscape(&key)) {
@@ -1420,29 +1431,26 @@ func (m *FunnelMap[K, V]) copyBucket(
 			for marked := meta & fMetaMask; marked != 0; marked &= marked - 1 {
 				j := firstMarkedByteIndex(marked)
 				ePtr := *b.At(j)
-				var h1v uintptr
-				var h2v uint8
-				if cacheHash[K]() {
-					hash := (*entryWithHash[K, V])(ePtr).hash
+				// Preserve the fingerprint stored when the entry was inserted.
+				// Shrinking folds all source buckets in this group into i.
+				h2v := uint8(meta >> ((j & 7) << 3))
+				idx := i
+				if growMask != 0 {
+					var hash uintptr
+					switch {
+					case cacheHash[K]():
+						hash = (*entryWithHash[K, V])(ePtr).hash
+					case m.intKey:
+						hash = intHash[K](noescape(unsafe.Pointer(&(*entryNoHash[K, V])(ePtr).key)))
+					default:
+						hash = m.keyHash(noescape(unsafe.Pointer(&(*entryNoHash[K, V])(ePtr).key)), m.seed)
+					}
+					h1v := h1(hash)
 					if m.intKey {
 						h1v = hash / fEntriesPerBucket
-						h2v = h2(hash ^ (hash >> 16))
-					} else {
-						h1v = h1(hash)
-						h2v = h2(hash)
 					}
-				} else {
-					if m.intKey {
-						hash := intHash[K](noescape(unsafe.Pointer(&(*entryNoHash[K, V])(ePtr).key)))
-						h1v = hash / fEntriesPerBucket
-						h2v = h2(hash ^ (hash >> 16))
-					} else {
-						hash := m.keyHash(noescape(unsafe.Pointer(&(*entryNoHash[K, V])(ePtr).key)), m.seed)
-						h1v = h1(hash)
-						h2v = h2(hash)
-					}
+					idx |= h1v & growMask
 				}
-				idx := i | (h1v & growMask)
 				destB := newTable.buckets.At(idx)
 				// Append entry to the destination bucket
 				destMeta := destB.meta

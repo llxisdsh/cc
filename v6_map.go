@@ -738,6 +738,9 @@ func (m *V6Map[K, V]) computeRangeRemaining(
 		if ctrl&v6FrozenMask == 0 {
 			return // Clear discarded a resize before it finished.
 		}
+		if deletedFrom != nil && m.table.Load() != deletedFrom {
+			deletedFrom = nil
+		}
 		for full := v6FullBits(ctrl); full != 0; full &= full - 1 {
 			lane := v6FirstMarkedLane(full)
 			key := old.entry(i, lane).ReadUnfenced().key

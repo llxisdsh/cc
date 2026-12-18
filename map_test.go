@@ -3272,6 +3272,7 @@ func TestMapComputeRangeUsesLiveKey(t *testing.T) {
 	m.Store(0, 1)
 	old := (*mapTable)(m.table)
 	m.Grow(1024)
+	m.Delete(0)
 	m.Store(math.Copysign(0, -1), 77)
 
 	m.computeRangeRemaining(old, 0, func(e *MapEntry[float64, int]) bool {
@@ -3379,6 +3380,15 @@ func TestMapComputePreservesStoredKeyRepresentation(t *testing.T) {
 	})
 	if !keptNegZero {
 		t.Fatal("Compute Update did not preserve stored -0 key")
+	}
+	m.Store(0, 3)
+	keptNegZero = false
+	m.Range(func(k float64, v int) bool {
+		keptNegZero = k == 0 && math.Signbit(k) && v == 3
+		return true
+	})
+	if !keptNegZero {
+		t.Fatal("Store update did not preserve stored -0 key")
 	}
 }
 
