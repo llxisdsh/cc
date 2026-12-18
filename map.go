@@ -863,15 +863,13 @@ findLoop:
 		table.size.Add(0, ^uintptr(0))
 
 		// Check if table shrinking is needed
-		if m.shrinkOn {
-			if newMeta&metaDataMask == metaEmpty {
-				if loadPtr(&m.rs) == nil {
-					tableLen := table.mask + 1
-					if m.minLen < tableLen {
-						size := int(table.size.Value(0))
-						if size < int(tableLen*entriesPerBucket/shrinkFraction) {
-							m.tryResize(table, mapShrinkHint, automaticResize)
-						}
+		if m.shrinkOn && newMeta&metaDataMask == metaEmpty && flags&computeSkipShrink == 0 {
+			if loadPtr(&m.rs) == nil {
+				tableLen := table.mask + 1
+				if m.minLen < tableLen {
+					size := int(table.size.Value(0))
+					if size < int(tableLen*entriesPerBucket/shrinkFraction) {
+						m.tryResize(table, mapShrinkHint, automaticResize)
 					}
 				}
 			}
@@ -1125,29 +1123,52 @@ scan:
 //
 //go:noinline
 func (m *Map[K, V]) computeRangeRemaining(
-	table *mapTable, start uintptr, yield func(*MapEntry[K, V]) bool,
+	old *mapTable, start uintptr, yield func(*MapEntry[K, V]) bool,
 ) {
-	var deletedFrom *mapTable
+	var table *mapTable
+	deleted := false
+	shouldContinue := true
+	fn := func(e *MapEntry[K, V]) {
+		if !e.Loaded() {
+			return
+		}
+		shouldContinue = yield(noEscape(e))
+		if e.op == deleteOp {
+			deleted = true
+		}
+	}
+
 scan:
-	for i := start; i <= table.mask; i++ {
-		for b := table.buckets.At(i); ; b = (*bucket)(loadPtr(&b.next)) {
+	for i := start; i <= old.mask; i++ {
+		for b := old.buckets.At(i); ; b = (*bucket)(loadPtr(&b.next)) {
 			meta := loadUint64(&b.meta)
 			if meta == metaEmpty {
 				break
 			}
-			// Release a replaced table without polling it for empty roots.
-			if deletedFrom != nil && loadPtr(&m.table) != unsafe.Pointer(deletedFrom) {
-				deletedFrom = nil
-			}
 			for marked := meta & metaMask; marked != 0; marked &= marked - 1 {
 				j := firstMarkedByteIndex(marked)
-				old := loadPtr(b.At(j))
-				if old == nil {
+				ptr := loadPtr(b.At(j))
+				if ptr == nil {
 					continue
 				}
-				// copyBucket preserves the fingerprint.
-				tag := uint8(meta >> ((j & 7) << 3))
-				if !m.computeRangeRemainingEntry(old, tag, yield, &deletedFrom) {
+				var keyPtr *K
+				if cacheHash[K]() {
+					keyPtr = &(*entryWithHash[K, V])(ptr).key
+				} else {
+					keyPtr = &(*entryNoHash[K, V])(ptr).key
+				}
+				if *keyPtr != *keyPtr {
+					continue
+				}
+				// Clear can replace the table during yield. Only shrink if the
+				// table observed before lookup is still current at the end.
+				if m.shrinkOn {
+					if cur := (*mapTable)(loadPtr(&m.table)); cur != table {
+						table, deleted = cur, false
+					}
+				}
+				m.computeEntry(keyPtr, fn, computeSkipIfNotFound|computeSkipShrink)
+				if !shouldContinue {
 					break scan
 				}
 			}
@@ -1156,140 +1177,9 @@ scan:
 			}
 		}
 	}
-	if deletedFrom != nil {
-		m.shrinkAfterRange(deletedFrom)
+	if deleted && table != nil {
+		m.shrinkAfterRange(table)
 	}
-}
-
-func (m *Map[K, V]) computeRangeRemainingEntry(
-	old unsafe.Pointer, tag uint8,
-	yield func(*MapEntry[K, V]) bool, deletedFrom **mapTable,
-) bool {
-	var key *K
-	var hash uintptr
-	if cacheHash[K]() {
-		e := (*entryWithHash[K, V])(old)
-		key, hash = &e.key, e.hash
-	} else {
-		key = &(*entryNoHash[K, V])(old).key
-	}
-	if *key != *key {
-		return true
-	}
-	var index uintptr
-	if m.intKey {
-		hash = intHash[K](noescape(unsafe.Pointer(key)))
-		index = hash / entriesPerBucket
-	} else {
-		if !cacheHash[K]() {
-			hash = m.keyHash(noescape(unsafe.Pointer(key)), m.seed)
-		}
-		index = h1(hash)
-	}
-	h2w := broadcast(tag)
-retry:
-	table := (*mapTable)(loadPtr(&m.table))
-	root := table.buckets.At(index & table.mask)
-	// Avoid locking chains with no matching fingerprint after Clear or Delete.
-	for b := root; ; b = (*bucket)(loadPtr(&b.next)) {
-		meta := loadUint64(&b.meta)
-		if markZeroBytes(meta^h2w) != 0 {
-			break
-		}
-		if meta&opNextMask == 0 {
-			return true
-		}
-	}
-
-	root.Lock()
-	if rs := (*rebuildState)(loadPtr(&m.rs)); rs != nil {
-		switch rs.hint {
-		case mapGrowHint, mapShrinkHint:
-			if loadPtr(&rs.newTable) != nil {
-				root.Unlock()
-				m.helpCopyAndWait(rs)
-				goto retry
-			}
-		case mapRebuildBlockWritersHint:
-			root.Unlock()
-			rs.latch.Wait()
-			goto retry
-		}
-	}
-	if loadPtr(&m.table) != unsafe.Pointer(table) {
-		root.Unlock()
-		goto retry
-	}
-
-	var prev *bucket
-	for b := root; ; prev, b = b, (*bucket)(b.next) {
-		meta := loadUint64Fast(&b.meta)
-		// A matching tag has its high bit set, so the locked slot is occupied.
-		marked := markZeroBytes(meta ^ h2w)
-		for ; marked != 0; marked &= marked - 1 {
-			ptr := *b.At(firstMarkedByteIndex(marked))
-			// Fast path when the entry was not replaced concurrently.
-			if ptr == old {
-				break
-			}
-			if cacheHash[K]() {
-				e := (*entryWithHash[K, V])(ptr)
-				if e.hash == hash && e.key == *key {
-					break
-				}
-			} else if (*entryNoHash[K, V])(ptr).key == *key {
-				break
-			}
-		}
-		if marked != 0 {
-			j := firstMarkedByteIndex(marked)
-			ptr := *b.At(j)
-			// Equal keys may have different representations, e.g. +0 and -0.
-			it := MapEntry[K, V]{loaded: true}
-			if cacheHash[K]() {
-				e := (*entryWithHash[K, V])(ptr)
-				it.entry.key, it.entry.val = e.key, e.val
-			} else {
-				it.entry = *(*entryNoHash[K, V])(ptr)
-			}
-			more := yield(noEscape(&it))
-			switch it.op {
-			case updateOp:
-				if cacheHash[K]() {
-					storePtr(b.At(j), unsafe.Pointer(&entryWithHash[K, V]{
-						hash: hash, key: it.entry.key, val: it.entry.val,
-					}))
-				} else {
-					updated := it.entry
-					storePtr(b.At(j), unsafe.Pointer(&updated))
-				}
-			case deleteOp:
-				if m.shrinkOn {
-					*deletedFrom = table
-				}
-				storePtr(b.At(j), nil)
-				meta = setByte(b.trimSpare(meta), h2Empty, j)
-				if b == root {
-					root.UnlockWithMeta(meta)
-				} else {
-					storeUint64(&b.meta, meta)
-					if mapPruneOverflowBuckets && meta&metaMask == 0 {
-						b.pruneEmpty(prev, meta)
-					}
-					root.Unlock()
-				}
-				table.size.Add(0, ^uintptr(0))
-				return more
-			}
-			root.Unlock()
-			return more
-		}
-		if meta&opNextMask == 0 {
-			break
-		}
-	}
-	root.Unlock()
-	return true
 }
 
 // Only shrink the scanned table. tryResize rechecks the table and load
