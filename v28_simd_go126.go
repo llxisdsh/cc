@@ -33,8 +33,6 @@ func v28CheckSIMD() {
 
 // The array loader was renamed in Go 1.27. Both versions can load
 // the aligned 32-byte bucket directly as a vector.
-//
-//go:nosplit
 func v28LoadTagWords(b v28BucketRef) v28TagWords {
 	return *(*v28TagWords)(b.ptr)
 }
@@ -47,14 +45,12 @@ func v28FirstMatch(mask uint32) uintptr { return v28FirstLane(mask) }
 
 func v28NextMatch(mask uint32, _ uintptr) uint32 { return mask & (mask - 1) }
 
-//go:nosplit
 func v28Match(words v28TagWords, tag uint8) uint32 {
 	return words.Equal(archsimd.BroadcastUint8x32(tag)).ToBits() & v28LaneMask
 }
 
 func v28MaskBits(mask uint32) uint32 { return mask }
 
-//go:nosplit
 func v28FullBits(words v28TagWords) uint32 {
 	// Unsigned min(tag, 1) leaves only empty and deleted tags unchanged.
 	return ^words.Min(archsimd.BroadcastUint8x32(v28TagDeleted)).Equal(words).ToBits() & v28LaneMask
