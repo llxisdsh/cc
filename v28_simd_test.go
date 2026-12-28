@@ -1,4 +1,4 @@
-//go:build !race && goexperiment.simd && go1.28
+//go:build !race && goexperiment.simdstable && go1.28
 
 package cc
 
@@ -17,38 +17,15 @@ func TestV28SIMDLayout(t *testing.T) {
 	if want := uint64(1)<<v28SlotsPerBucket - 1; v28LaneMask != want {
 		t.Fatalf("lane mask = %#x, want %#x", v28LaneMask, want)
 	}
-	var bitmap [simd.MaxMaskBitsLen + 1]uint
-	for i := range bitmap {
-		bitmap[i] = ^uint(0)
-	}
 	mask := simd.BroadcastUint8s(0).Equal(simd.BroadcastUint8s(1))
-	if n := mask.ToBits(bitmap[:]); n != 1 || bitmap[0] != 0 {
-		t.Fatalf("empty mask = (%d, %#x), want (1, 0)", n, bitmap[0])
-	}
-	for _, word := range bitmap[1:] {
-		if word != ^uint(0) {
-			t.Fatal("ToBits changed a trailing destination word")
-		}
+	if got := v28MaskBits(mask); got != 0 {
+		t.Fatalf("empty mask = %#x, want 0", got)
 	}
 	full := simd.BroadcastUint8s(0).Equal(simd.BroadcastUint8s(0))
-	full.ToBits(bitmap[:])
-	if want := uint(1)<<width - 1; bitmap[0] != want {
-		t.Fatalf("full mask = %#x, want %#x", bitmap[0], want)
+	if got, want := v28MaskBits(full), uint64(1)<<width-1; got != want {
+		t.Fatalf("full mask = %#x, want %#x", got, want)
 	}
 	t.Logf("vector bytes=%d, tag lanes=%d, emulated=%v", width, v28SlotsPerBucket, simd.Emulated())
-}
-
-func TestV28SIMDToBitsShortDestination(t *testing.T) {
-	dst := [2]uint{17, 23}
-	defer func() {
-		if recover() == nil {
-			t.Error("ToBits did not panic for a short destination")
-		}
-		if dst != [2]uint{17, 23} {
-			t.Error("ToBits modified a short destination")
-		}
-	}()
-	simd.BroadcastUint8s(0).Equal(simd.BroadcastUint8s(0)).ToBits(dst[:0])
 }
 
 func TestV28SIMDMasks(t *testing.T) {

@@ -1,4 +1,4 @@
-//go:build !race && goexperiment.simd && go1.28
+//go:build !race && goexperiment.simdstable && go1.28
 
 package cc
 
@@ -227,9 +227,7 @@ func (m *V28Map[K, V]) Load(key K) (value V, ok bool) {
 			goto retryBucket
 		}
 		words := simd.LoadUint8s(unsafe.Slice((*uint8)(b.ptr), simd.Uint8s{}.Len()))
-		var bitmap [simd.MaxMaskBitsLen]uint
-		words.Equal(simd.BroadcastUint8s(tag)).ToBits(bitmap[:])
-		match := uint64(bitmap[0]) & laneMask
+		match := v28MaskBits(words.Equal(simd.BroadcastUint8s(tag))) & laneMask
 		for match != 0 {
 			lane := uintptr(bits.TrailingZeros64(match))
 			e := table.entries.At(bi*slots + lane)
@@ -243,8 +241,7 @@ func (m *V28Map[K, V]) Load(key K) (value V, ok bool) {
 			}
 			match &= match - 1
 		}
-		words.Equal(simd.BroadcastUint8s(v28TagEmpty)).ToBits(bitmap[:])
-		if uint64(bitmap[0])&laneMask != 0 {
+		if v28MaskBits(words.Equal(simd.BroadcastUint8s(v28TagEmpty)))&laneMask != 0 {
 			if ctrl != (*atomic.Uint32)(unsafe.Add(b.ptr, slots)).Load() {
 				goto retryBucket
 			}

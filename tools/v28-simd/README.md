@@ -1,19 +1,19 @@
 # V28 SIMD backend
 
-This branch targets Go 1.28 and calls the native
-`simd.Mask8s.ToBits(dst []uint) int` API directly. It also requires
-`simd.MaxMaskBitsLen`. The probing loop lives in `V28Map.Load`; there is no
-project-level forwarding helper or Go 1.27 compatibility overlay.
+This branch targets Go 1.28 stable SIMD. Stable `simd` is enabled by default
+in Go 1.28, so ordinary users do not need to set `GOEXPERIMENT`. The probing
+loop lives in `V28Map.Load`.
 
-The target API is based on [CL 855881](https://go.dev/cl/855881). Its inclusion
-in Go 1.28, final signature, and compiler support for SIMD in generic methods
-must be verified against the released toolchain. This branch is prepared for
-that release, not a claim that the release has already been validated.
+Go 1.28rc1 does not yet expose `simd.Mask8s.ToBits` or
+`simd.MaxMaskBitsLen`. The rc1-compatible implementation converts the mask to
+the portable byte vector and compresses its sign bits locally. It is kept
+behind the same stable-SIMD build condition, so the source remains portable
+while the upstream mask extraction API can be adopted later if it lands.
 
 ## Build selection
 
-- Go 1.28+, `GOEXPERIMENT=simd`, and a non-race build select the V28 backend.
-- Older Go versions, builds without the experiment, and race builds expose
+- Go 1.28+, stable SIMD, and a non-race build select the V28 backend.
+- Older Go versions, `GOEXPERIMENT=nosimdstable`, and race builds expose
   `V28Map` as an alias of `Map`; they do not exercise V28.
 - The root `go.mod` remains at Go 1.24 for those fallback builds.
 - The SIMD CI job uses Go `1.28.x` and native Go commands. It requires that
@@ -21,31 +21,30 @@ that release, not a claim that the release has already been validated.
 
 ## Before merging into main
 
-1. Verify that released Go 1.28 provides the expected `ToBits` API and can
+1. Verify that the Go 1.28 toolchain exposes stable `simd` by default and can
    compile the direct generic `Load` method.
-2. Run ordinary tests, then enable the SIMD experiment and run the full suite
-   and focused V28 tests. The following commands assume the Go 1.28 toolchain:
+2. Run ordinary tests, then run the full suite and focused V28 tests. The
+   following commands assume the Go 1.28 toolchain:
 
    ```powershell
-   $env:GOEXPERIMENT = 'nosimd'
+   Remove-Item Env:GOEXPERIMENT -ErrorAction SilentlyContinue
    go test ./...
-   $env:GOEXPERIMENT = 'simd'
    go build ./...
    go test ./...
    go test -run '^TestV28' -count=10 ./...
+   $env:GOEXPERIMENT = 'nosimdstable'
+   go test ./...
    ```
 
 3. Run V28 on amd64 and arm64, and check supported vector widths and
    hit/miss benchmarks. Race tests validate only the Map fallback.
 4. Revisit the root README's Experimental label after validating V28 itself.
-   A Go release does not by itself make the library or its SIMD dependency
-   stable. Keep any upstream experiment requirement explicit.
+   Stable SIMD in Go does not by itself make the V28 map API stable.
 
-If the API and compiler behavior match these expectations, no further V28
-source migration is planned before merging. Otherwise, adjust or defer the
-merge. If SIMD becomes available without the experiment, remove
-`goexperiment.simd` from the V28/test build constraints and
-`!goexperiment.simd` from the fallback constraint together, and update CI.
+The stable SIMD build condition is `goexperiment.simdstable`. If a future
+toolchain adds a native mask-to-bits API, it can replace the local conversion
+after a benchmark comparison; the build selection does not need another user
+configurable switch.
 
 ## SIMD width
 

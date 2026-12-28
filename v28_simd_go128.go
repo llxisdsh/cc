@@ -1,4 +1,4 @@
-//go:build !race && goexperiment.simd && go1.28
+//go:build !race && goexperiment.simdstable && go1.28
 
 package cc
 
@@ -16,7 +16,7 @@ func v28InitSIMDLayout() {
 	vectorBytes := uintptr(simd.Uint8s{}.Len())
 	// Alignment requires a power of two; probing currently consumes one word.
 	if vectorBytes < v28MinVectorBytes || vectorBytes > v28MaxVectorBytes ||
-		vectorBytes&(vectorBytes-1) != 0 || vectorBytes > uintptr(bits.UintSize) {
+		vectorBytes&(vectorBytes-1) != 0 {
 		panic("cc: unsupported V28 SIMD vector size")
 	}
 	v28VectorBytes = vectorBytes
@@ -24,25 +24,34 @@ func v28InitSIMDLayout() {
 	v28LaneMask = uint64(1)<<v28SlotsPerBucket - 1
 }
 
+// v28MaskBits converts the portable mask to one bit per byte lane. Go 1.28rc1
+// does not yet expose Mask8s.ToBits, so use the portable mask/vector
+// conversions that are available in that toolchain.
+func v28MaskBits(mask simd.Mask8s) uint64 {
+	var words [v28MaxVectorBytes / 8]uint64
+	mask.ToInt8s().ToBits().ReshapeToUint64s().Store(words[:])
+
+	var bitmap uint64
+	for i := uintptr(0); i < v28VectorBytes/8; i++ {
+		byteBits := ((words[i] & 0x8080808080808080) * 0x0002040810204081) >> 56
+		bitmap |= byteBits << (i * 8)
+	}
+	return bitmap
+}
+
 func v28MatchBits(b v28Bucket, tag uint8) uint64 {
-	var bitmap [simd.MaxMaskBitsLen]uint
 	words := simd.LoadUint8s(unsafe.Slice((*uint8)(b.ptr), simd.Uint8s{}.Len()))
-	words.Equal(simd.BroadcastUint8s(tag)).ToBits(bitmap[:])
-	return uint64(bitmap[0]) & v28LaneMask
+	return v28MaskBits(words.Equal(simd.BroadcastUint8s(tag))) & v28LaneMask
 }
 
 func v28EmptyBits(b v28Bucket) uint64 {
-	var bitmap [simd.MaxMaskBitsLen]uint
 	words := simd.LoadUint8s(unsafe.Slice((*uint8)(b.ptr), simd.Uint8s{}.Len()))
-	words.Equal(simd.BroadcastUint8s(v28TagEmpty)).ToBits(bitmap[:])
-	return uint64(bitmap[0]) & v28LaneMask
+	return v28MaskBits(words.Equal(simd.BroadcastUint8s(v28TagEmpty))) & v28LaneMask
 }
 
 func v28DeletedBits(b v28Bucket) uint64 {
-	var bitmap [simd.MaxMaskBitsLen]uint
 	words := simd.LoadUint8s(unsafe.Slice((*uint8)(b.ptr), simd.Uint8s{}.Len()))
-	words.Equal(simd.BroadcastUint8s(v28TagDeleted)).ToBits(bitmap[:])
-	return uint64(bitmap[0]) & v28LaneMask
+	return v28MaskBits(words.Equal(simd.BroadcastUint8s(v28TagDeleted))) & v28LaneMask
 }
 
 // v28InsertLane prefers a deleted lane in the same bucket snapshot when the
@@ -59,9 +68,7 @@ func v28InsertLane(b v28Bucket, empty uint64) (uintptr, bool) {
 }
 
 func v28FullBits(b v28Bucket) uint64 {
-	var bitmap [simd.MaxMaskBitsLen]uint
 	words := simd.LoadUint8s(unsafe.Slice((*uint8)(b.ptr), simd.Uint8s{}.Len()))
 	// Portable Uint8s has no Greater: x > 1 is equivalent to (x & 0xfe) != 0.
-	words.And(simd.BroadcastUint8s(0xfe)).NotEqual(simd.BroadcastUint8s(0)).ToBits(bitmap[:])
-	return uint64(bitmap[0]) & v28LaneMask
+	return v28MaskBits(words.And(simd.BroadcastUint8s(0xfe)).NotEqual(simd.BroadcastUint8s(0))) & v28LaneMask
 }

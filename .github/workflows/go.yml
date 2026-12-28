@@ -77,12 +77,11 @@ jobs:
 #          slug: llxisdsh/pb
 
   test-amd64-simd:
-    name: Run tests on linux/amd64 with goexperiment.simd
+    name: Run tests on linux/amd64 with stable SIMD
     runs-on: ubuntu-latest
     env:
       GOOS: linux
       GOARCH: amd64
-      GOEXPERIMENT: simd
       CGO_ENABLED: '0'
     steps:
       - name: Checkout
@@ -99,7 +98,7 @@ jobs:
       - name: Install dependencies
         run: go mod download
 
-      - name: Build with SIMD experiment
+      - name: Build with stable SIMD
         run: |
           go version
           go env GOOS GOARCH GOEXPERIMENT
