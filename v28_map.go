@@ -1,14 +1,16 @@
-//go:build !race && amd64 && goexperiment.simd
+//go:build !race && ((go1.26 && !go1.28 && amd64 && goexperiment.simd) || (go1.28 && goexperiment.simdstable))
 
 package cc
 
 import (
+	"encoding/binary"
 	"math/bits"
 	"math/rand/v2"
 	"runtime"
-	"simd/archsimd"
 	"sync/atomic"
 	"unsafe"
+
+	"golang.org/x/sys/cpu"
 )
 
 const (
@@ -36,10 +38,9 @@ const (
 )
 
 const (
-	v28MinBuckets     = 8
-	v28SlotsPerBucket = 28
-	v28LoadFactor     = 0.9375
-	v28LaneMask       = uint32(1)<<v28SlotsPerBucket - 1
+	v28MinBuckets = 8
+	v28LoadFactor = 0.9375
+	v28CtrlBytes  = 4
 )
 
 const (
@@ -78,7 +79,7 @@ const (
 
 // V28Map is an experimental SIMD-probed open-addressed map.
 //
-// Each 32-byte bucket stores 28 one-byte tags plus a compact control word.
+// Each bucket is one SIMD vector: 12, 28 or 60 tags and a 32-bit control word.
 // Entries are kept in a separate flat array and addressed by bucket/lane,
 // so probing stays cache-dense while key/value storage remains contiguous.
 // Reads use a bucket version snapshot; writes publish through a short
@@ -109,7 +110,7 @@ type V28Map[K comparable, V any] struct {
 // Writers check nextTable before probing. Keep it and the size counter's
 // base and mask in the first eight words, ahead of the copy counters.
 type v28Table[K comparable, V any] struct {
-	buckets       unsafeSlice[v28Bucket]
+	buckets       unsafe.Pointer // Aligned base of packed [tags | ctrl] records, not pointers.
 	entries       unsafeSlice[v28Entry[K, V]]
 	mask          uintptr
 	probeLimit    uintptr
@@ -126,12 +127,10 @@ type v28Table[K comparable, V any] struct {
 	bucketBacking unsafe.Pointer
 }
 
-// v28Bucket stores the tags and control word for a bucket.
-// Layout: 28 bytes for 28 slots of tags, 4 bytes for control metadata.
-// Total 32 bytes.
-// Alignment: 32-byte aligned (manually aligned via makeV28Buckets function).
-// Padding: Perfectly packed to exactly 32 bytes, which aligns optimally with
-// AVX2 vector registers and cache line half-blocks. 0 bytes of padding.
+// v28BucketRef is a temporary address, never stored in the bucket array.
+// Each bucket occupies exactly one SIMD vector in a single byte allocation.
+// The last four bytes hold ctrl, so their lanes never participate in probing.
+// Example for a 32-byte vector:
 //
 // ┌───────────────────────────────────────────────────────────────────┐
 // │                   28 × 8-bit h2 tags (224 bits)                   │
@@ -140,9 +139,9 @@ type v28Table[K comparable, V any] struct {
 // │              version (30 bits)               │frozen│   writing   │
 // │                  bits 31-2                   │bit 1 │    bit 0    │
 // └──────────────────────────────────────────────┴──────┴─────────────┘
-type v28Bucket struct {
-	tags [28]byte
-	ctrl atomic.Uint32
+type v28BucketRef struct {
+	ptr   unsafe.Pointer
+	slots uintptr
 }
 
 type v28Entry[K comparable, V any] struct {
@@ -161,9 +160,7 @@ func NewV28Map[K comparable, V any](options ...func(*MapConfig)) *V28Map[K, V] {
 }
 
 func (m *V28Map[K, V]) init(cfg *MapConfig) {
-	if !archsimd.X86.AVX2() {
-		panicV28MapRequiresAVX2()
-	}
+	v28CheckSIMD()
 	if cfg.keyHash == nil {
 		cfg.keyHash = parseKeyInterface[K]()
 	}
@@ -204,31 +201,31 @@ func (m *V28Map[K, V]) Load(key K) (value V, ok bool) {
 	tag, start := v28HashParts(hash, m.intKey, table.mask)
 	for probe := uintptr(0); probe < table.probeLimit; probe++ {
 		bi := (start + probe) & table.mask
-		b := table.buckets.At(bi)
+		b := table.bucket(bi, v28TagWords{}.Len())
 		// spins := 0
 	retryBucket:
-		ctrl := b.ctrl.Load()
+		ctrl := b.ctrl().Load()
 		if ctrl&v28WritingMask != 0 {
 			// delay(&spins)
 			goto retryBucket
 		}
 		words := v28LoadTagWords(b)
-		match := v28MatchBits(words, tag)
-		for match != 0 {
-			lane := uintptr(bits.TrailingZeros32(match))
-			e := table.entry(bi, lane)
+		match := v28Match(words, tag)
+		for v28AnyMatch(match) {
+			lane := v28FirstMatch(match)
+			e := table.entries.At(bi*b.slots + lane)
 			k, v := e.key, e.val
-			ctrl2 := b.ctrl.Load()
+			ctrl2 := b.ctrl().Load()
 			if ctrl != ctrl2 {
 				goto retryBucket
 			}
 			if k == key {
 				return v, true
 			}
-			match &= match - 1
+			match = v28NextMatch(match, lane)
 		}
-		if v28EmptyBits(words) != 0 {
-			if ctrl != b.ctrl.Load() {
+		if v28AnyMatch(v28Match(words, v28TagEmpty)) {
+			if ctrl != b.ctrl().Load() {
 				goto retryBucket
 			}
 			return *new(V), false
@@ -373,11 +370,11 @@ func (m *V28Map[K, V]) Range(yield func(K, V) bool) {
 		val V
 	}
 
-	var cache [v28SlotsPerBucket]rangeEntry[K, V]
+	var cache [v28MaxSlotsPerBucket]rangeEntry[K, V]
 	for i := uintptr(0); i <= table.mask; i++ {
-		b := table.buckets.At(i)
+		b := table.bucket(i, v28TagWords{}.Len())
 	retry:
-		ctrl := b.ctrl.Load()
+		ctrl := b.ctrl().Load()
 		if ctrl&v28WritingMask != 0 {
 			goto retry
 		}
@@ -385,13 +382,13 @@ func (m *V28Map[K, V]) Range(yield func(K, V) bool) {
 		full := v28FullBits(words)
 		cacheCount := 0
 		for full != 0 {
-			lane := uintptr(bits.TrailingZeros32(full))
-			e := table.entry(i, lane)
+			lane := v28FirstLane(full)
+			e := table.entries.At(i*b.slots + lane)
 			cache[cacheCount] = rangeEntry[K, V]{key: e.key, val: e.val}
 			cacheCount++
 			full &= full - 1
 		}
-		ctrl2 := b.ctrl.Load()
+		ctrl2 := b.ctrl().Load()
 		if ctrl != ctrl2 {
 			goto retry
 		}
@@ -440,22 +437,22 @@ func (m *V28Map[K, V]) stats() v28MapStats {
 	stats.Buckets = table.bucketLen()
 	stats.Capacity = stats.Buckets * v28SlotsPerBucket
 	for i := uintptr(0); i <= table.mask; i++ {
-		b := table.buckets.At(i)
+		b := table.bucket(i, v28TagWords{}.Len())
 		words := v28LoadTagWords(b)
 		full := v28FullBits(words)
 		empty := v28EmptyBits(words)
 		tombstones := v28DeletedBits(words)
-		fullCount := uintptr(bits.OnesCount32(full))
+		fullCount := uintptr(v28CountBits(full))
 		stats.FullLanes += fullCount
-		stats.EmptyLanes += uintptr(bits.OnesCount32(empty))
-		stats.TombstoneLanes += uintptr(bits.OnesCount32(tombstones))
+		stats.EmptyLanes += uintptr(v28CountBits(empty))
+		stats.TombstoneLanes += uintptr(v28CountBits(tombstones))
 		if fullCount == v28SlotsPerBucket {
 			stats.FullBuckets++
 		}
 		fullScan := full
 		for fullScan != 0 {
-			lane := uintptr(bits.TrailingZeros32(fullScan))
-			e := table.entry(i, lane)
+			lane := v28FirstLane(fullScan)
+			e := table.entries.At(i*b.slots + lane)
 			var hash uintptr
 			if m.intKey {
 				hash = intHash[K](noescape(unsafe.Pointer(&e.key)))
@@ -564,9 +561,9 @@ func (m *V28Map[K, V]) storeIn(
 	tag, start := v28HashParts(hash, m.intKey, table.mask)
 	for probe := uintptr(0); probe < table.probeLimit; probe++ {
 		bi := (start + probe) & table.mask
-		b := table.buckets.At(bi)
+		b := table.bucket(bi, v28TagWords{}.Len())
 	retryBucket:
-		ctrl := b.ctrl.Load()
+		ctrl := b.ctrl().Load()
 		if ctrl&v28FrozenMask != 0 {
 			return v28Frozen, *new(V), false, false
 		}
@@ -574,12 +571,12 @@ func (m *V28Map[K, V]) storeIn(
 			goto retryBucket
 		}
 		words := v28LoadTagWords(b)
-		match := v28MatchBits(words, tag)
-		for match != 0 {
-			lane := uintptr(bits.TrailingZeros32(match))
-			e := table.entry(bi, lane)
+		match := v28Match(words, tag)
+		for v28AnyMatch(match) {
+			lane := v28FirstMatch(match)
+			e := table.entries.At(bi*b.slots + lane)
 			k, v := e.key, e.val
-			if ctrl != b.ctrl.Load() {
+			if ctrl != b.ctrl().Load() {
 				goto retryBucket
 			}
 			if k == *key {
@@ -600,10 +597,10 @@ func (m *V28Map[K, V]) storeIn(
 				v28EndWriteModified(b, ctrl)
 				return v28OK, v, true, false
 			}
-			match &= match - 1
+			match = v28NextMatch(match, lane)
 		}
-		if empty := v28EmptyBits(words); empty != 0 {
-			if ctrl != b.ctrl.Load() {
+		if empty := v28Match(words, v28TagEmpty); v28AnyMatch(empty) {
+			if ctrl != b.ctrl().Load() {
 				goto retryBucket
 			}
 			ctrl, status := v28BeginWriteWithCtrl(b, ctrl)
@@ -614,7 +611,7 @@ func (m *V28Map[K, V]) storeIn(
 				return status, *new(V), false, false
 			}
 			lane, reuseDeleted := v28InsertLane(words, empty)
-			e := table.entry(bi, lane)
+			e := table.entries.At(bi*b.slots + lane)
 			e.key = *key
 			e.val = *val
 			v28StoreTag(b, lane, tag)
@@ -624,15 +621,15 @@ func (m *V28Map[K, V]) storeIn(
 				return v28OK, *val, false, false
 			}
 			local := table.size.Add(v28CntOccupied, 1)
-			return v28OK, *val, false, empty&(empty-1) == 0 && int(local) >= table.stripeCap
+			return v28OK, *val, false, int(local) >= table.stripeCap && !v28AnyMatch(v28NextMatch(empty, lane))
 		}
 		if v28EnableSameKeyTombstoneReuse {
-			tombstones := v28DeletedBits(words)
-			for tombstones != 0 {
-				lane := uintptr(bits.TrailingZeros32(tombstones))
-				e := table.entry(bi, lane)
+			tombstones := v28Match(words, v28TagDeleted)
+			for v28AnyMatch(tombstones) {
+				lane := v28FirstMatch(tombstones)
+				e := table.entries.At(bi*b.slots + lane)
 				k := e.key
-				if ctrl != b.ctrl.Load() {
+				if ctrl != b.ctrl().Load() {
 					goto retryBucket
 				}
 				if k == *key {
@@ -651,10 +648,10 @@ func (m *V28Map[K, V]) storeIn(
 					table.size.Add(v28CntTombstones, ^uintptr(0))
 					return v28OK, *val, false, false
 				}
-				tombstones &= tombstones - 1
+				tombstones = v28NextMatch(tombstones, lane)
 			}
 		}
-		if ctrl != b.ctrl.Load() {
+		if ctrl != b.ctrl().Load() {
 			goto retryBucket
 		}
 	}
@@ -671,9 +668,9 @@ func (m *V28Map[K, V]) updateIn(
 	tag, start := v28HashParts(hash, m.intKey, table.mask)
 	for probe := uintptr(0); probe < table.probeLimit; probe++ {
 		bi := (start + probe) & table.mask
-		b := table.buckets.At(bi)
+		b := table.bucket(bi, v28TagWords{}.Len())
 	retryBucket:
-		ctrl := b.ctrl.Load()
+		ctrl := b.ctrl().Load()
 		if ctrl&v28FrozenMask != 0 {
 			return v28Frozen, *new(V), false
 		}
@@ -681,12 +678,12 @@ func (m *V28Map[K, V]) updateIn(
 			goto retryBucket
 		}
 		words := v28LoadTagWords(b)
-		match := v28MatchBits(words, tag)
-		for match != 0 {
-			lane := uintptr(bits.TrailingZeros32(match))
-			e := table.entry(bi, lane)
+		match := v28Match(words, tag)
+		for v28AnyMatch(match) {
+			lane := v28FirstMatch(match)
+			e := table.entries.At(bi*b.slots + lane)
 			k, previous := e.key, e.val
-			if ctrl != b.ctrl.Load() {
+			if ctrl != b.ctrl().Load() {
 				goto retryBucket
 			}
 			if k == *key {
@@ -707,15 +704,15 @@ func (m *V28Map[K, V]) updateIn(
 				v28EndWriteModified(b, ctrl)
 				return v28OK, previous, true
 			}
-			match &= match - 1
+			match = v28NextMatch(match, lane)
 		}
-		if v28EmptyBits(words) != 0 {
-			if ctrl != b.ctrl.Load() {
+		if v28AnyMatch(v28Match(words, v28TagEmpty)) {
+			if ctrl != b.ctrl().Load() {
 				goto retryBucket
 			}
 			return v28OK, *new(V), false
 		}
-		if ctrl != b.ctrl.Load() {
+		if ctrl != b.ctrl().Load() {
 			goto retryBucket
 		}
 	}
@@ -762,9 +759,9 @@ func (m *V28Map[K, V]) deleteIn(
 	tag, start := v28HashParts(hash, m.intKey, table.mask)
 	for probe := uintptr(0); probe < table.probeLimit; probe++ {
 		bi := (start + probe) & table.mask
-		b := table.buckets.At(bi)
+		b := table.bucket(bi, v28TagWords{}.Len())
 	retryBucket:
-		ctrl := b.ctrl.Load()
+		ctrl := b.ctrl().Load()
 		if ctrl&v28FrozenMask != 0 {
 			return v28Frozen, *new(V), false
 		}
@@ -772,12 +769,12 @@ func (m *V28Map[K, V]) deleteIn(
 			goto retryBucket
 		}
 		words := v28LoadTagWords(b)
-		match := v28MatchBits(words, tag)
-		for match != 0 {
-			lane := uintptr(bits.TrailingZeros32(match))
-			e := table.entry(bi, lane)
+		match := v28Match(words, tag)
+		for v28AnyMatch(match) {
+			lane := v28FirstMatch(match)
+			e := table.entries.At(bi*b.slots + lane)
 			k, v := e.key, e.val
-			if ctrl != b.ctrl.Load() {
+			if ctrl != b.ctrl().Load() {
 				goto retryBucket
 			}
 			if k == *key {
@@ -804,15 +801,15 @@ func (m *V28Map[K, V]) deleteIn(
 				}
 				return v28OK, prev, true
 			}
-			match &= match - 1
+			match = v28NextMatch(match, lane)
 		}
-		if v28EmptyBits(words) != 0 {
-			if ctrl != b.ctrl.Load() {
+		if v28AnyMatch(v28Match(words, v28TagEmpty)) {
+			if ctrl != b.ctrl().Load() {
 				goto retryBucket
 			}
 			return v28OK, *new(V), false
 		}
-		if ctrl != b.ctrl.Load() {
+		if ctrl != b.ctrl().Load() {
 			goto retryBucket
 		}
 	}
@@ -829,9 +826,9 @@ func (m *V28Map[K, V]) compareAndSwapIn(
 	tag, start := v28HashParts(hash, m.intKey, table.mask)
 	for probe := uintptr(0); probe < table.probeLimit; probe++ {
 		bi := (start + probe) & table.mask
-		b := table.buckets.At(bi)
+		b := table.bucket(bi, v28TagWords{}.Len())
 	retryBucket:
-		ctrl := b.ctrl.Load()
+		ctrl := b.ctrl().Load()
 		if ctrl&v28FrozenMask != 0 {
 			return v28Frozen, false
 		}
@@ -839,12 +836,12 @@ func (m *V28Map[K, V]) compareAndSwapIn(
 			goto retryBucket
 		}
 		words := v28LoadTagWords(b)
-		match := v28MatchBits(words, tag)
-		for match != 0 {
-			lane := uintptr(bits.TrailingZeros32(match))
-			e := table.entry(bi, lane)
+		match := v28Match(words, tag)
+		for v28AnyMatch(match) {
+			lane := v28FirstMatch(match)
+			e := table.entries.At(bi*b.slots + lane)
 			k, cur := e.key, e.val
-			if ctrl != b.ctrl.Load() {
+			if ctrl != b.ctrl().Load() {
 				goto retryBucket
 			}
 			if k == *key {
@@ -862,15 +859,15 @@ func (m *V28Map[K, V]) compareAndSwapIn(
 				v28EndWriteModified(b, ctrl)
 				return v28OK, true
 			}
-			match &= match - 1
+			match = v28NextMatch(match, lane)
 		}
-		if v28EmptyBits(words) != 0 {
-			if ctrl != b.ctrl.Load() {
+		if v28AnyMatch(v28Match(words, v28TagEmpty)) {
+			if ctrl != b.ctrl().Load() {
 				goto retryBucket
 			}
 			return v28OK, false
 		}
-		if ctrl != b.ctrl.Load() {
+		if ctrl != b.ctrl().Load() {
 			goto retryBucket
 		}
 	}
@@ -886,9 +883,9 @@ func (m *V28Map[K, V]) compareAndDeleteIn(
 	tag, start := v28HashParts(hash, m.intKey, table.mask)
 	for probe := uintptr(0); probe < table.probeLimit; probe++ {
 		bi := (start + probe) & table.mask
-		b := table.buckets.At(bi)
+		b := table.bucket(bi, v28TagWords{}.Len())
 	retryBucket:
-		ctrl := b.ctrl.Load()
+		ctrl := b.ctrl().Load()
 		if ctrl&v28FrozenMask != 0 {
 			return v28Frozen, false
 		}
@@ -896,12 +893,12 @@ func (m *V28Map[K, V]) compareAndDeleteIn(
 			goto retryBucket
 		}
 		words := v28LoadTagWords(b)
-		match := v28MatchBits(words, tag)
-		for match != 0 {
-			lane := uintptr(bits.TrailingZeros32(match))
-			e := table.entry(bi, lane)
+		match := v28Match(words, tag)
+		for v28AnyMatch(match) {
+			lane := v28FirstMatch(match)
+			e := table.entries.At(bi*b.slots + lane)
 			k, cur := e.key, e.val
-			if ctrl != b.ctrl.Load() {
+			if ctrl != b.ctrl().Load() {
 				goto retryBucket
 			}
 			if k == *key {
@@ -927,15 +924,15 @@ func (m *V28Map[K, V]) compareAndDeleteIn(
 				}
 				return v28OK, true
 			}
-			match &= match - 1
+			match = v28NextMatch(match, lane)
 		}
-		if v28EmptyBits(words) != 0 {
-			if ctrl != b.ctrl.Load() {
+		if v28AnyMatch(v28Match(words, v28TagEmpty)) {
+			if ctrl != b.ctrl().Load() {
 				goto retryBucket
 			}
 			return v28OK, false
 		}
-		if ctrl != b.ctrl.Load() {
+		if ctrl != b.ctrl().Load() {
 			goto retryBucket
 		}
 	}
@@ -951,9 +948,9 @@ func (m *V28Map[K, V]) computeIn(
 	tag, start := v28HashParts(hash, m.intKey, table.mask)
 	for probe := uintptr(0); probe < table.probeLimit; probe++ {
 		bi := (start + probe) & table.mask
-		b := table.buckets.At(bi)
+		b := table.bucket(bi, v28TagWords{}.Len())
 	retryBucket:
-		ctrl := b.ctrl.Load()
+		ctrl := b.ctrl().Load()
 		if ctrl&v28FrozenMask != 0 {
 			return v28Frozen, *new(V), false, false
 		}
@@ -961,12 +958,12 @@ func (m *V28Map[K, V]) computeIn(
 			goto retryBucket
 		}
 		words := v28LoadTagWords(b)
-		match := v28MatchBits(words, tag)
-		for match != 0 {
-			lane := uintptr(bits.TrailingZeros32(match))
-			e := table.entry(bi, lane)
+		match := v28Match(words, tag)
+		for v28AnyMatch(match) {
+			lane := v28FirstMatch(match)
+			e := table.entries.At(bi*b.slots + lane)
 			k, v := e.key, e.val
-			if ctrl != b.ctrl.Load() {
+			if ctrl != b.ctrl().Load() {
 				goto retryBucket
 			}
 			if k == *key {
@@ -1004,10 +1001,10 @@ func (m *V28Map[K, V]) computeIn(
 					return v28OK, it.entry.val, true, false
 				}
 			}
-			match &= match - 1
+			match = v28NextMatch(match, lane)
 		}
-		if empty := v28EmptyBits(words); empty != 0 {
-			if ctrl != b.ctrl.Load() {
+		if empty := v28Match(words, v28TagEmpty); v28AnyMatch(empty) {
+			if ctrl != b.ctrl().Load() {
 				goto retryBucket
 			}
 			ctrl, status := v28BeginWriteWithCtrl(b, ctrl)
@@ -1026,7 +1023,7 @@ func (m *V28Map[K, V]) computeIn(
 				v28EndWriteUnchanged(b, ctrl)
 				return v28OK, *new(V), false, false
 			}
-			e := table.entry(bi, lane)
+			e := table.entries.At(bi*b.slots + lane)
 			e.key = *key
 			e.val = it.entry.val
 			v28StoreTag(b, lane, tag)
@@ -1036,15 +1033,15 @@ func (m *V28Map[K, V]) computeIn(
 				return v28OK, it.entry.val, false, false
 			}
 			local := table.size.Add(v28CntOccupied, 1)
-			return v28OK, it.entry.val, false, empty&(empty-1) == 0 && int(local) >= table.stripeCap
+			return v28OK, it.entry.val, false, int(local) >= table.stripeCap && !v28AnyMatch(v28NextMatch(empty, lane))
 		}
 		if v28EnableSameKeyTombstoneReuse {
-			tombstones := v28DeletedBits(words)
-			for tombstones != 0 {
-				lane := uintptr(bits.TrailingZeros32(tombstones))
-				e := table.entry(bi, lane)
+			tombstones := v28Match(words, v28TagDeleted)
+			for v28AnyMatch(tombstones) {
+				lane := v28FirstMatch(tombstones)
+				e := table.entries.At(bi*b.slots + lane)
 				k := e.key
-				if ctrl != b.ctrl.Load() {
+				if ctrl != b.ctrl().Load() {
 					goto retryBucket
 				}
 				if k == *key {
@@ -1070,10 +1067,10 @@ func (m *V28Map[K, V]) computeIn(
 					table.size.Add(v28CntTombstones, ^uintptr(0))
 					return v28OK, it.entry.val, false, false
 				}
-				tombstones &= tombstones - 1
+				tombstones = v28NextMatch(tombstones, lane)
 			}
 		}
-		if ctrl != b.ctrl.Load() {
+		if ctrl != b.ctrl().Load() {
 			goto retryBucket
 		}
 	}
@@ -1124,7 +1121,7 @@ func (m *V28Map[K, V]) tryResize(old *v28Table[K, V], occupied int) *v28Table[K,
 
 func (m *V28Map[K, V]) startResize(old *v28Table[K, V], nextLen uintptr, empty bool) *v28Table[K, V] {
 	if !empty && nextLen < old.bucketLen() {
-		nextLen = bucketShrinkLen(old.bucketLen(), nextLen, unsafe.Sizeof(v28Bucket{}))
+		nextLen = bucketShrinkLen(old.bucketLen(), nextLen, v28VectorBytes)
 	}
 	next := newV28Table[K, V](nextLen)
 	if empty {
@@ -1145,8 +1142,8 @@ func (m *V28Map[K, V]) helpResize(old *v28Table[K, V]) *v28Table[K, V] {
 func (old *v28Table[K, V]) freezeAndCount() int {
 	live := 0
 	for i := range old.bucketLen() {
-		words := v28FreezeAndLoadTags(old.buckets.At(i))
-		live += bits.OnesCount32(v28FullBits(words))
+		words := v28FreezeAndLoadTags(old.bucket(i, v28TagWords{}.Len()))
+		live += v28CountBits(v28FullBits(words))
 	}
 	return live
 }
@@ -1164,12 +1161,12 @@ func (m *V28Map[K, V]) helpResizeInto(old, next *v28Table[K, V]) *v28Table[K, V]
 		end := start + old.chunkSz
 		copied := uintptr(0)
 		for i := start; i < end; i++ {
-			b := old.buckets.At(i)
+			b := old.bucket(i, v28TagWords{}.Len())
 			words := v28FreezeAndLoadTags(b)
 			full := v28FullBits(words)
 			for full != 0 {
-				lane := uintptr(bits.TrailingZeros32(full))
-				e := old.entry(i, lane)
+				lane := v28FirstLane(full)
+				e := old.entries.At(i*b.slots + lane)
 				var hash uintptr
 				if m.intKey {
 					hash = intHash[K](noescape(unsafe.Pointer(&e.key)))
@@ -1186,18 +1183,20 @@ func (m *V28Map[K, V]) helpResizeInto(old, next *v28Table[K, V]) *v28Table[K, V]
 			appendToDest:
 				for {
 					bi := (insertStart + probe) & next.mask
-					b := next.buckets.At(bi)
+					b := next.bucket(bi, v28TagWords{}.Len())
 					for {
 						words := v28LoadTagWords(b)
-						empty := v28EmptyBits(words)
-						if empty == 0 {
+						lane := v28FirstMatch(v28Match(words, v28TagEmpty))
+						if lane >= b.slots {
 							break
 						}
-						lane := uintptr(bits.TrailingZeros32(empty))
 						wordBase := lane &^ 3
 						shift := uint((lane & 3) * 8)
+						if cpu.IsBigEndian {
+							shift = 24 - shift
+						}
 						mask := uint32(0xff) << shift
-						wordp := (*uint32)(unsafe.Pointer(&b.tags[wordBase]))
+						wordp := (*uint32)(unsafe.Add(b.ptr, wordBase))
 						word := atomic.LoadUint32(wordp)
 						if word&mask != 0 {
 							continue
@@ -1205,7 +1204,7 @@ func (m *V28Map[K, V]) helpResizeInto(old, next *v28Table[K, V]) *v28Table[K, V]
 						if !atomic.CompareAndSwapUint32(wordp, word, word|uint32(tag)<<shift) {
 							continue
 						}
-						dst := next.entry(bi, lane)
+						dst := next.entries.At(bi*b.slots + lane)
 						dst.key = e.key
 						dst.val = e.val
 						break appendToDest
@@ -1301,21 +1300,18 @@ func newV28Table[K comparable, V any](bucketLen uintptr) *v28Table[K, V] {
 	return table
 }
 
-func makeV28Buckets(bucketLen uintptr) (unsafeSlice[v28Bucket], unsafe.Pointer) {
-	stride := unsafe.Sizeof(v28Bucket{})
-	align := stride
-	backing := make([]byte, bucketLen*stride+align-1)
+func makeV28Buckets(bucketLen uintptr) (unsafe.Pointer, unsafe.Pointer) {
+	align := v28VectorBytes
+	backing := make([]byte, bucketLen*align+align-1)
 	basePtr := unsafe.Pointer(unsafe.SliceData(backing))
-	base := uintptr(basePtr)
-	aligned := (base + align - 1) &^ (align - 1)
-	return unsafeSlice[v28Bucket]{ptr: unsafe.Pointer(aligned)}, basePtr //nolint:all
+	return unsafe.Add(basePtr, -uintptr(basePtr)&(align-1)), basePtr
 }
 
 //go:nosplit
 func v28HashParts(hash uintptr, intKey bool, mask uintptr) (uint8, uintptr) {
 	// V28 keeps separate SIMD tag bytes, so it does not need h2's high-bit full
 	// marker. Use an 8-bit-ish tag (excluding empty/deleted) to reduce false
-	// positives across 28 lanes. Non-integer starts use the next hash bits so
+	// positives across lanes. Non-integer starts use the next hash bits so
 	// tag and bucket selection do not overlap.
 	if intKey {
 		mixed := uint64(hash) * uint64(0x9e3779b97f4a7c15)
@@ -1349,34 +1345,44 @@ func (table *v28Table[K, V]) bucketLen() uintptr {
 }
 
 //go:nosplit
-func (table *v28Table[K, V]) entry(bucketIdx, lane uintptr) *v28Entry[K, V] {
-	return table.entries.At(bucketIdx*v28SlotsPerBucket + lane)
+func (table *v28Table[K, V]) bucket(i uintptr, width int) v28BucketRef {
+	// Callers supply Len() from their SIMD specialization so both the
+	// stride and the control word offset fold to constants.
+	return v28BucketRef{
+		ptr:   unsafe.Add(table.buckets, i*uintptr(width)),
+		slots: uintptr(width - v28CtrlBytes),
+	}
 }
 
-func v28BeginWriteWithCtrl(b *v28Bucket, ctrl uint32) (uint32, v28Status) {
+//go:nosplit
+func (b v28BucketRef) ctrl() *atomic.Uint32 {
+	return (*atomic.Uint32)(unsafe.Add(b.ptr, b.slots))
+}
+
+func v28BeginWriteWithCtrl(b v28BucketRef, ctrl uint32) (uint32, v28Status) {
 	if ctrl&v28FrozenMask != 0 {
 		return 0, v28Frozen
 	}
 	if ctrl&v28WritingMask != 0 {
 		return 0, v28Retry
 	}
-	if !b.ctrl.CompareAndSwap(ctrl, ctrl|v28WritingMask) {
+	if !b.ctrl().CompareAndSwap(ctrl, ctrl|v28WritingMask) {
 		return 0, v28Retry
 	}
 	return ctrl, v28OK
 }
 
-func v28EndWriteUnchanged(b *v28Bucket, ctrl uint32) {
-	b.ctrl.Store(ctrl)
+func v28EndWriteUnchanged(b v28BucketRef, ctrl uint32) {
+	b.ctrl().Store(ctrl)
 }
 
-func v28EndWriteModified(b *v28Bucket, ctrl uint32) {
-	b.ctrl.Store(v28BumpCtrl(ctrl))
+func v28EndWriteModified(b v28BucketRef, ctrl uint32) {
+	b.ctrl().Store(v28BumpCtrl(ctrl))
 }
 
-func v28FreezeAndLoadTags(b *v28Bucket) archsimd.Uint8x32 {
+func v28FreezeAndLoadTags(b v28BucketRef) v28TagWords {
 	for {
-		ctrl := b.ctrl.Load()
+		ctrl := b.ctrl().Load()
 		if ctrl&v28FrozenMask != 0 {
 			return v28LoadTagWords(b)
 		}
@@ -1385,7 +1391,7 @@ func v28FreezeAndLoadTags(b *v28Bucket) archsimd.Uint8x32 {
 		}
 		// Freezing never modifies tags. One CAS excludes writers before
 		// reading them, without an intermediate writing state.
-		if b.ctrl.CompareAndSwap(ctrl, v28BumpCtrl(ctrl|v28FrozenMask)) {
+		if b.ctrl().CompareAndSwap(ctrl, v28BumpCtrl(ctrl|v28FrozenMask)) {
 			return v28LoadTagWords(b)
 		}
 	}
@@ -1402,45 +1408,29 @@ func v28BumpCtrl(ctrl uint32) uint32 {
 }
 
 //go:nosplit
-func v28StoreTag(b *v28Bucket, lane uintptr, tag uint8) {
-	b.tags[lane] = tag
+func v28StoreTag(b v28BucketRef, lane uintptr, tag uint8) {
+	*(*uint8)(unsafe.Add(b.ptr, lane)) = tag
 }
 
-//go:nosplit
-func v28MatchBits(words archsimd.Uint8x32, tag uint8) uint32 {
-	return words.Equal(archsimd.BroadcastUint8x32(tag)).ToBits() & v28LaneMask
+func v28EmptyBits(words v28TagWords) v28Bits {
+	return v28MaskBits(v28Match(words, v28TagEmpty))
 }
 
-//go:nosplit
-func v28EmptyBits(words archsimd.Uint8x32) uint32 {
-	return words.Equal(archsimd.BroadcastUint8x32(v28TagEmpty)).ToBits() & v28LaneMask
-}
-
-//go:nosplit
-func v28DeletedBits(words archsimd.Uint8x32) uint32 {
-	return words.Equal(archsimd.BroadcastUint8x32(v28TagDeleted)).ToBits() & v28LaneMask
+func v28DeletedBits(words v28TagWords) v28Bits {
+	return v28MaskBits(v28Match(words, v28TagDeleted))
 }
 
 // v28InsertLane prefers a deleted lane in the same bucket snapshot when the
 // bucket also has an empty lane, so absence is still proven by that snapshot.
 // Reusing deleted lanes from earlier buckets would need a cross-bucket proof
 // under concurrent delete/insert races.
-//
-//go:nosplit
-func v28InsertLane(words archsimd.Uint8x32, empty uint32) (uintptr, bool) {
+func v28InsertLane(words v28TagWords, empty v28Mask) (uintptr, bool) {
 	if v28EnableTerminalTombstoneReuse {
-		if deleted := v28DeletedBits(words); deleted != 0 {
-			return uintptr(bits.TrailingZeros32(deleted)), true
+		if deleted := v28Match(words, v28TagDeleted); v28AnyMatch(deleted) {
+			return v28FirstMatch(deleted), true
 		}
 	}
-	return uintptr(bits.TrailingZeros32(empty)), false
-}
-
-//go:nosplit
-func v28FullBits(words archsimd.Uint8x32) uint32 {
-	// Unsigned min(tag, 1) leaves only empty and deleted tags unchanged.
-	// Mask off the four control bytes loaded along with the 28 tags.
-	return ^words.Min(archsimd.BroadcastUint8x32(v28TagDeleted)).Equal(words).ToBits() & v28LaneMask
+	return v28FirstMatch(empty), false
 }
 
 // ============================================================================
@@ -1562,17 +1552,12 @@ func wyRead8Mix(ptr *byte, i int) uint64 {
 
 //go:nosplit
 func wyRead64(ptr *byte, i int) uint64 {
-	return *(*uint64)(unsafe.Add(unsafe.Pointer(ptr), i))
+	return binary.NativeEndian.Uint64((*[8]byte)(unsafe.Add(unsafe.Pointer(ptr), i))[:])
 }
 
 //go:nosplit
 func wyRead32(ptr *byte, i int) uint32 {
-	return *(*uint32)(unsafe.Add(unsafe.Pointer(ptr), i))
-}
-
-//go:noinline
-func panicV28MapRequiresAVX2() {
-	panic("cc: V28Map requires AVX2")
+	return binary.NativeEndian.Uint32((*[4]byte)(unsafe.Add(unsafe.Pointer(ptr), i))[:])
 }
 
 //go:noinline

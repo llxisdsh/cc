@@ -1,9 +1,11 @@
-//go:build !race && amd64 && goexperiment.simd
+//go:build !race && ((go1.26 && !go1.28 && amd64 && goexperiment.simd) || (go1.28 && goexperiment.simdstable))
 
 package cc
 
 import (
+	"encoding/binary"
 	"math"
+	"math/rand/v2"
 	"strconv"
 	"sync"
 	"testing"
@@ -214,13 +216,13 @@ func TestV28MapIntHashPartsAvoidsPowerOfTwoStrideClustering(t *testing.T) {
 }
 
 func TestV28FullBits(t *testing.T) {
-	b := newV28Table[int, int](v28MinBuckets).buckets.At(0)
-	b.ctrl.Store(0xff018002) // Control bytes share the SIMD load with the tags.
+	b := newV28Table[int, int](v28MinBuckets).bucket(0, int(v28VectorBytes))
+	b.ctrl().Store(0xff018002) // Control bytes share the SIMD load with the tags.
 	for seed := range 256 {
-		var want uint32
-		for i := range b.tags {
-			tag := uint8(seed + i*17)
-			b.tags[i] = tag
+		var want v28Bits
+		for i := range v28SlotsPerBucket {
+			tag := uint8(seed + int(i)*17)
+			v28StoreTag(b, i, tag)
 			if tag > v28TagDeleted {
 				want |= 1 << i
 			}
@@ -228,6 +230,74 @@ func TestV28FullBits(t *testing.T) {
 		if got := v28FullBits(v28LoadTagWords(b)); got != want {
 			t.Fatalf("seed %d: full lanes = %#x, want %#x", seed, got, want)
 		}
+	}
+}
+
+func TestV28SIMDMasks(t *testing.T) {
+	table := newV28Table[int, int](v28MinBuckets)
+	bucket := table.bucket(0, v28TagWords{}.Len())
+	data := unsafe.Slice((*byte)(table.buckets), v28VectorBytes)
+	check := func(tag uint8) {
+		t.Helper()
+		var want [4]v28Bits
+		for i := uintptr(0); i < v28SlotsPerBucket; i++ {
+			bit := v28Bits(1) << i
+			if data[i] == tag {
+				want[0] |= bit
+			}
+			if data[i] == v28TagEmpty {
+				want[1] |= bit
+			}
+			if data[i] == v28TagDeleted {
+				want[2] |= bit
+			}
+			if data[i] > v28TagDeleted {
+				want[3] |= bit
+			}
+		}
+		words := v28LoadTagWords(bucket)
+		match := v28Match(words, tag)
+		got := [4]v28Bits{v28MaskBits(match), v28EmptyBits(words), v28DeletedBits(words), v28FullBits(words)}
+		if got != want {
+			t.Fatalf("tag=%#x data=%x: masks=%x, want %x", tag, data, got, want)
+		}
+		left := want[0]
+		for v28AnyMatch(match) {
+			lane := v28FirstMatch(match)
+			if left == 0 || lane != v28FirstLane(left) {
+				t.Fatalf("tag=%#x: got lane %d for remaining mask %#x", tag, lane, left)
+			}
+			left &= left - 1
+			match = v28NextMatch(match, lane)
+		}
+		if left != 0 {
+			t.Fatalf("tag=%#x: missing lanes %#x", tag, left)
+		}
+	}
+	for value := range 256 {
+		for i := range data {
+			data[i] = uint8(value)
+		}
+		copy(data[v28SlotsPerBucket:], []byte{0, 1, uint8(value), 0xff})
+		check(uint8(value))
+		check(uint8(value + 1))
+	}
+	rng := rand.New(rand.NewPCG(1234, 5678))
+	for range 4096 {
+		tag := uint8(rng.Uint32())
+		for i := range data {
+			switch rng.IntN(4) {
+			case 0:
+				data[i] = v28TagEmpty
+			case 1:
+				data[i] = v28TagDeleted
+			case 2:
+				data[i] = tag
+			default:
+				data[i] = uint8(rng.Uint32())
+			}
+		}
+		check(tag)
 	}
 }
 
@@ -259,29 +329,29 @@ func TestV28MapSkippedWritesDoNotPublish(t *testing.T) {
 	}
 	keyCopy := key
 	_, start := v28HashParts(m.hashKey(&keyCopy), m.intKey, table.mask)
-	b := table.buckets.At(start)
-	ctrl := b.ctrl.Load()
+	b := table.bucket(start, int(v28VectorBytes))
+	ctrl := b.ctrl().Load()
 
 	if actual, loaded := m.LoadOrStore(key, 99); !loaded || actual != key {
 		t.Fatalf("LoadOrStore = (%d, %v), want (%d, true)", actual, loaded, key)
 	}
-	if got := b.ctrl.Load(); got != ctrl {
+	if got := b.ctrl().Load(); got != ctrl {
 		t.Fatalf("LoadOrStore bumped ctrl: got %#x, want %#x", got, ctrl)
 	}
 	if previous, loaded := m.LoadAndUpdate(key, key); !loaded || previous != key {
 		t.Fatalf("LoadAndUpdate = (%d, %v), want (%d, true)", previous, loaded, key)
 	}
-	if got := b.ctrl.Load(); got != ctrl {
+	if got := b.ctrl().Load(); got != ctrl {
 		t.Fatalf("LoadAndUpdate bumped ctrl: got %#x, want %#x", got, ctrl)
 	}
 	m.Store(key, key)
-	if got := b.ctrl.Load(); got != ctrl {
+	if got := b.ctrl().Load(); got != ctrl {
 		t.Fatalf("Store bumped ctrl: got %#x, want %#x", got, ctrl)
 	}
 	if m.CompareAndSwap(key, key+1, key+2) {
 		t.Fatal("CompareAndSwap with mismatched old succeeded")
 	}
-	if got := b.ctrl.Load(); got != ctrl {
+	if got := b.ctrl().Load(); got != ctrl {
 		t.Fatalf("failed CompareAndSwap bumped ctrl: got %#x, want %#x", got, ctrl)
 	}
 	if !m.CompareAndSwap(key, key, key) {
@@ -290,11 +360,11 @@ func TestV28MapSkippedWritesDoNotPublish(t *testing.T) {
 	if value, ok := m.Load(key); !ok || value != key {
 		t.Fatalf("Load after same-value CompareAndSwap = (%d, %v), want (%d, true)", value, ok, key)
 	}
-	ctrl = b.ctrl.Load()
+	ctrl = b.ctrl().Load()
 	if m.CompareAndDelete(key, key+1) {
 		t.Fatal("CompareAndDelete with mismatched old succeeded")
 	}
-	if got := b.ctrl.Load(); got != ctrl {
+	if got := b.ctrl().Load(); got != ctrl {
 		t.Fatalf("failed CompareAndDelete bumped ctrl: got %#x, want %#x", got, ctrl)
 	}
 }
@@ -382,6 +452,45 @@ func TestV28MapDeleteCompactsOnResize(t *testing.T) {
 	}
 }
 
+func TestV28MapLoadAcrossFullAndDeletedBuckets(t *testing.T) {
+	n := int(v28SlotsPerBucket*3 + 1)
+	m := NewV28Map[int, int](WithCapacity(n), WithKeyHasher(func(int, uintptr) uintptr { return 0 }))
+	for i := range n {
+		m.Store(i, i+1)
+	}
+	for i := range n {
+		if value, ok := m.Load(i); !ok || value != i+1 {
+			t.Fatalf("Load(%d) = (%d, %v), want (%d, true)", i, value, ok, i+1)
+		}
+	}
+	for i := 0; i < n; i += 3 {
+		m.Delete(i)
+	}
+	for i := range n + 1 {
+		value, ok := m.Load(i)
+		wantOK := i < n && i%3 != 0
+		if ok != wantOK || (ok && value != i+1) {
+			t.Fatalf("Load(%d) after deletes = (%d, %v), want present=%v", i, value, ok, wantOK)
+		}
+	}
+}
+
+func TestV28MapLoadAllocs(t *testing.T) {
+	m := NewV28Map[string, int]()
+	m.Store("present", 1)
+	allocs := testing.AllocsPerRun(100, func() {
+		if value, ok := m.Load("present"); !ok || value != 1 {
+			t.Fatal("lost key")
+		}
+		if _, ok := m.Load("missing"); ok {
+			t.Fatal("unexpected hit")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("Load allocations = %g, want 0", allocs)
+	}
+}
+
 func TestV28MapSameKeyTombstoneReuse(t *testing.T) {
 	if !v28EnableSameKeyTombstoneReuse {
 		t.Skip("same-key tombstone reuse disabled")
@@ -391,14 +500,14 @@ func TestV28MapSameKeyTombstoneReuse(t *testing.T) {
 		WithKeyHasher(func(int, uintptr) uintptr { return 0 }),
 	)
 
-	for i := range v28SlotsPerBucket {
+	for i := range int(v28SlotsPerBucket) {
 		m.Store(i, i*10)
 	}
 	before := m.stats()
 	if before.Live != v28SlotsPerBucket || before.Occupied != v28SlotsPerBucket || before.Tombstones != 0 {
 		t.Fatalf("stats before delete = %+v, want live=%d occupied=%d tombstones=0", before, v28SlotsPerBucket, v28SlotsPerBucket)
 	}
-	if empty := v28EmptyBits(v28LoadTagWords(m.table.Load().buckets.At(0))); empty != 0 {
+	if empty := v28EmptyBits(v28LoadTagWords(m.table.Load().bucket(0, int(v28VectorBytes)))); empty != 0 {
 		t.Fatalf("test bucket has empty lanes before delete: %#x", empty)
 	}
 
@@ -406,7 +515,7 @@ func TestV28MapSameKeyTombstoneReuse(t *testing.T) {
 	if prev, ok := m.LoadAndDelete(key); !ok || prev != 10 {
 		t.Fatalf("LoadAndDelete = (%d, %v), want (10, true)", prev, ok)
 	}
-	if empty := v28EmptyBits(v28LoadTagWords(m.table.Load().buckets.At(0))); empty != 0 {
+	if empty := v28EmptyBits(v28LoadTagWords(m.table.Load().bucket(0, int(v28VectorBytes)))); empty != 0 {
 		t.Fatalf("test bucket has empty lanes after delete: %#x", empty)
 	}
 	if stats := m.stats(); stats.Live != before.Live-1 || stats.Occupied != before.Occupied || stats.Tombstones != 1 {
@@ -598,7 +707,7 @@ func TestV28MapStringResize(t *testing.T) {
 }
 
 func TestV28MapLongProbeLimitSurvivesResizeBadHash(t *testing.T) {
-	const n = v28SlotsPerBucket*64*3 + 1
+	n := int(v28SlotsPerBucket)*64*3 + 1
 	m := NewV28Map[int, int](
 		WithCapacity(1),
 		WithKeyHasher(func(int, uintptr) uintptr { return 0 }),
@@ -624,29 +733,57 @@ func TestV28MapLongProbeLimitSurvivesResizeBadHash(t *testing.T) {
 }
 
 func TestV28MapBucketAndEntryAlignment(t *testing.T) {
-	size := unsafe.Sizeof(v28Bucket{})
-	if size != 32 {
-		t.Fatalf("bucket size = %d, want 32", size)
+	size := uintptr(v28TagWords{}.Len())
+	if size != v28VectorBytes || v28SlotsPerBucket != size-v28CtrlBytes {
+		t.Fatalf("layout = (%d, %d), vector bytes = %d", v28VectorBytes, v28SlotsPerBucket, size)
 	}
 	table := newV28Table[int, int](v28MinBuckets)
 	checkProbeTableLayout(t, unsafe.Sizeof(*table), 14, unsafe.Offsetof(table.nextTable),
 		unsafe.Offsetof(table.size)+unsafe.Offsetof(table.size.mask), unsafe.Offsetof(table.copyIdx))
-	bucketBase := uintptr(unsafe.Pointer(table.buckets.At(0)))
-	align := size
-	if bucketBase&(uintptr(align)-1) != 0 {
-		t.Fatalf("bucket base = %#x, want %d-byte aligned", bucketBase, align)
+	bucketBase := uintptr(table.buckets)
+	if bucketBase&(size-1) != 0 {
+		t.Fatalf("bucket base = %#x, want %d-byte aligned", bucketBase, size)
 	}
-	if uintptr(unsafe.Pointer(table.buckets.At(1)))-bucketBase != size {
-		t.Fatal("bucket stride mismatch")
+	for i := range table.bucketLen() {
+		b := table.bucket(i, v28TagWords{}.Len())
+		if uintptr(b.ptr) != bucketBase+i*size || b.slots != v28SlotsPerBucket {
+			t.Fatalf("bucket %d: incorrect stride or slot count", i)
+		}
+		if uintptr(unsafe.Pointer(b.ctrl())) != bucketBase+(i+1)*size-v28CtrlBytes {
+			t.Fatalf("bucket %d: ctrl is not the last word", i)
+		}
 	}
 	entryBase := uintptr(unsafe.Pointer(table.entries.At(0)))
-	if entryBase&(uintptr(align)-1) != 0 {
-		t.Fatalf("entry base = %#x, want %d-byte aligned", entryBase, align)
+	if entryBase&(size-1) != 0 {
+		t.Fatalf("entry base = %#x, want %d-byte aligned", entryBase, size)
+	}
+}
+
+func TestV28MapPackedBuckets(t *testing.T) {
+	table := newV28Table[int, int](v28MinBuckets)
+	// Populate raw records independently of bucket(), ctrl() and v28StoreTag.
+	data := unsafe.Slice((*byte)(table.buckets), table.bucketLen()*v28VectorBytes)
+	for i := range table.bucketLen() {
+		record := data[i*v28VectorBytes : (i+1)*v28VectorBytes]
+		for lane := range v28SlotsPerBucket {
+			record[lane] = byte(i + 2)
+		}
+		binary.NativeEndian.PutUint32(record[v28SlotsPerBucket:], uint32(i+2)*0x01010101)
+	}
+	want := v28Bits(1)<<v28SlotsPerBucket - 1
+	for i := range table.bucketLen() {
+		b := table.bucket(i, v28TagWords{}.Len())
+		if got := b.ctrl().Load(); got != uint32(i+2)*0x01010101 {
+			t.Fatalf("bucket %d: wrong ctrl %#x", i, got)
+		}
+		if got := v28MaskBits(v28Match(v28LoadTagWords(b), byte(i+2))); got != want {
+			t.Fatalf("bucket %d: matched %#x, want %#x", i, got, want)
+		}
 	}
 }
 
 func TestV28MapAutomaticCompactionCapacity(t *testing.T) {
-	testProbeCompaction(t, NewV28Map[int, int], v28SlotsPerBucket, 8, func(m *V28Map[int, int]) probeTestTable {
+	testProbeCompaction(t, NewV28Map[int, int], int(v28SlotsPerBucket), 8, func(m *V28Map[int, int]) probeTestTable {
 		old := m.table.Load()
 		occupied := int(old.size.Value(v28CntOccupied))
 		return probeTestTable{
@@ -676,7 +813,7 @@ func TestV28MapCompareWithInterfaceValues(t *testing.T) {
 }
 
 func TestV28MapSignedZeroKeyRepresentation(t *testing.T) {
-	// Fill all 28 lanes in one bucket so deleting +0.0 and reinserting -0.0
+	// Fill all lanes in one bucket so deleting +0.0 and reinserting -0.0
 	// exercises the same-key tombstone reuse path.
 	for _, viaCompute := range []bool{false, true} {
 		m := NewV28Map[float64, int](
@@ -684,7 +821,7 @@ func TestV28MapSignedZeroKeyRepresentation(t *testing.T) {
 			WithKeyHasher(func(float64, uintptr) uintptr { return 1 << 8 }),
 		)
 		m.Store(0, 1)
-		for k := 1; k < v28SlotsPerBucket; k++ {
+		for k := 1; k < int(v28SlotsPerBucket); k++ {
 			m.Store(float64(k), k)
 		}
 		m.Delete(0)

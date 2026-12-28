@@ -77,12 +77,27 @@ jobs:
 #          slug: llxisdsh/pb
 
   test-amd64-simd:
-    name: Run tests on linux/amd64 with goexperiment.simd
+    name: V28 on linux/amd64 (Go ${{ matrix.go }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - go: '1.26.x'
+            experiment: simd
+            backend: v28_simd_go126.go
+            fallback: ''
+          - go: '1.27.x'
+            experiment: simd
+            backend: v28_simd_go126.go
+            fallback: ''
+          - go: '>=1.28.0-rc.1'
+            experiment: ''
+            backend: v28_simd_go128.go
+            fallback: nosimdstable
     env:
       GOOS: linux
       GOARCH: amd64
-      GOEXPERIMENT: simd
       CGO_ENABLED: '0'
     steps:
       - name: Checkout
@@ -93,20 +108,36 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: 'stable'
+          go-version: ${{ matrix.go }}
           check-latest: true
 
       - name: Install dependencies
         run: go mod download
 
-      - name: Build with SIMD experiment
+      - name: Check V28 backend and run tests
+        env:
+          GOEXPERIMENT: ${{ matrix.experiment }}
         run: |
           go version
           go env GOOS GOARCH GOEXPERIMENT
+          go list -f '{{range .GoFiles}}{{println .}}{{end}}' . | grep -Fx '${{ matrix.backend }}'
           go build -v ./...
+          go test -v -run '^(TestV28|TestMapOrdinaryWritesWithInterfaceValues)' .
 
-      - name: Run SIMD tests
-        run: go test -v -run '^TestV28Map' ./...
+      - name: Check V28 fallback
+        env:
+          GOEXPERIMENT: ${{ matrix.fallback }}
+        run: |
+          go list -f '{{range .GoFiles}}{{println .}}{{end}}' . | grep -Fx v28_map_fallback.go
+          go test -run '^TestMapOrdinaryWritesWithInterfaceValues$' .
+
+      - name: Cross-compile portable V28 tests for linux/arm64
+        if: matrix.backend == 'v28_simd_go128.go'
+        env:
+          GOARCH: arm64
+        run: |
+          go list -f '{{range .GoFiles}}{{println .}}{{end}}' . | grep -Fx v28_simd_go128.go
+          go test -c -o "$RUNNER_TEMP/cc-arm64.test" .
 
   test-arm32:
     name: Run tests on linux/arm32
