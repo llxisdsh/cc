@@ -797,7 +797,7 @@ type pooledLocalCounterNPool struct {
 // zero value is not usable.
 //
 // Notes:
-//   - All indexed methods require i < n. Bounds are unchecked for performance;
+//   - All indices must be less than n. Bounds are unchecked for performance;
 //     invalid indices can access invalid memory or corrupt another counter group.
 type PooledLocalCounterN struct {
 	base         unsafe.Pointer
@@ -952,6 +952,19 @@ func (c *PooledLocalCounterN) Value(i uintptr) uintptr {
 		ptr = unsafe.Add(ptr, rowBytes)
 	}
 	return sum
+}
+
+// ValuePair sums counters i and j in one pass over the P-local slots.
+// Both indices must be less than n; bounds are not checked.
+// With concurrent updates, the two totals are not an atomic snapshot.
+func (c *PooledLocalCounterN) ValuePair(i, j uintptr) (a, b uintptr) {
+	const word = unsafe.Sizeof(atomic.Uintptr{})
+	for pid := uintptr(0); pid <= c.mask; pid++ {
+		row := unsafe.Add(c.base, pid<<pooledLocalCounterNRowShift)
+		a += (*atomic.Uintptr)(unsafe.Add(row, i*word)).Load()
+		b += (*atomic.Uintptr)(unsafe.Add(row, j*word)).Load()
+	}
+	return
 }
 
 // Reset atomically reads counter i and resets it to zero in all P-local slots.

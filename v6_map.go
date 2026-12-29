@@ -777,8 +777,7 @@ func (m *V6Map[K, V]) stats() v6MapStats {
 	table := m.table.Load()
 	var occupied, tombstones uintptr
 	if table != nil {
-		occupied = table.size.Value(v6CntOccupied)
-		tombstones = table.size.Value(v6CntTombstones)
+		occupied, tombstones = table.size.ValuePair(v6CntOccupied, v6CntTombstones)
 	}
 	stats := v6MapStats{
 		Live:       occupied - tombstones,
@@ -833,9 +832,7 @@ func (m *V6Map[K, V]) Size() int {
 	if table == nil {
 		return 0
 	}
-	occupied := int(table.size.Value(v6CntOccupied))
-	tombstones := int(table.size.Value(v6CntTombstones))
-	return max(occupied-tombstones, 0)
+	return probeSize(&table.size)
 }
 
 // Clear clears all key-value pairs from the map.
@@ -1471,10 +1468,7 @@ func (m *V6Map[K, V]) Grow(sizeAdd int) {
 			table = m.table.Load()
 			continue
 		}
-		occupied := int(table.size.Value(v6CntOccupied))
-		tombstones := int(table.size.Value(v6CntTombstones))
-		live := max(occupied-tombstones, 0)
-		newLen := v6CalcBucketLen(live + sizeAdd)
+		newLen := v6CalcBucketLen(probeSize(&table.size) + sizeAdd)
 		if newLen <= table.bucketLen() {
 			return
 		}
@@ -1502,10 +1496,7 @@ func (m *V6Map[K, V]) Shrink() {
 		if table.bucketLen() <= m.minLen {
 			return
 		}
-		occupied := int(table.size.Value(v6CntOccupied))
-		tombstones := int(table.size.Value(v6CntTombstones))
-		live := max(occupied-tombstones, 0)
-		newLen := max(v6CalcBucketLen(live), m.minLen)
+		newLen := max(v6CalcBucketLen(probeSize(&table.size)), m.minLen)
 		if newLen >= table.bucketLen() {
 			return
 		}
@@ -1555,9 +1546,7 @@ func (m *V6Map[K, V]) CloneTo(clone *V6Map[K, V]) {
 	clone.canDedup = m.canDedup
 	clone.shrinkOn = m.shrinkOn
 	clone.minLen = m.minLen
-	occupied := int(table.size.Value(v6CntOccupied))
-	tombstones := int(table.size.Value(v6CntTombstones))
-	bucketLen := max(v6CalcBucketLen(max(occupied-tombstones, 0)), m.minLen)
+	bucketLen := max(v6CalcBucketLen(probeSize(&table.size)), m.minLen)
 	clone.table.Store(newV6Table[K, V](bucketLen))
 	for k, v := range m.All() {
 		clone.Store(k, v)
@@ -1575,9 +1564,9 @@ func (m *V6Map[K, V]) tryResize(old *v6Table[K, V], occupied int) *v6Table[K, V]
 		return m.helpResize(old)
 	}
 
-	current := int(old.size.Value(v6CntOccupied))
-	live := current - int(old.size.Value(v6CntTombstones))
-	aggressive := occupied == probeLimitReached || v6EnableAggressiveGrow && current-occupied >= 2
+	current, tombstones := old.size.ValuePair(v6CntOccupied, v6CntTombstones)
+	live := int(current - tombstones)
+	aggressive := occupied == probeLimitReached || v6EnableAggressiveGrow && int(current)-occupied >= 2
 	nextLen, empty := probeResizeLen(old.bucketLen(), m.minLen, live,
 		aggressive, m.shrinkOn, v6CalcBucketLen, old.freezeAndCount, &old.allocating)
 	if !empty && nextLen < old.bucketLen() {

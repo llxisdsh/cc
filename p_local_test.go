@@ -546,6 +546,23 @@ func TestPooledLocalCounterN_Basic(t *testing.T) {
 	}
 }
 
+func TestPooledLocalCounterN_ValuePair(t *testing.T) {
+	var rows [4][pooledLocalCounterNChunkLen]atomic.Uintptr
+	// Place the group at the end of each shared row.
+	const start = pooledLocalCounterNChunkLen - 2
+	c := PooledLocalCounterN{base: unsafe.Pointer(&rows[0][start]), mask: 3, n: 2}
+	rows[0][0].Store(99)
+	rows[0][start].Store(2)
+	rows[1][start+1].Store(5)
+	rows[3][start].Store(6)
+	if a, b := c.ValuePair(1, 0); a != 5 || b != 8 {
+		t.Fatalf("ValuePair(1, 0) = (%d, %d), want (5, 8)", a, b)
+	}
+	if a, b := c.ValuePair(1, 1); a != 5 || b != 5 {
+		t.Fatalf("ValuePair(1, 1) = (%d, %d), want (5, 5)", a, b)
+	}
+}
+
 func TestPooledLocalCounterN_Isolation(t *testing.T) {
 	var pool pooledLocalCounterNPool
 	a := pool.New(2)
@@ -589,9 +606,9 @@ func TestPooledLocalCounterN_Race(t *testing.T) {
 	}
 	wg.Wait()
 
-	total := c.Value(0) + c.Value(1)
-	if want := uintptr(workers * loops); total != want {
-		t.Fatalf("total = %d, want %d", total, want)
+	a, b := c.ValuePair(0, 1)
+	if want := uintptr(workers * loops / 2); a != want || b != want {
+		t.Fatalf("ValuePair = (%d, %d), want %d each", a, b, want)
 	}
 }
 

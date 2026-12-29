@@ -101,6 +101,19 @@ func TestProbeResizeChunks(t *testing.T) {
 	}
 }
 
+func TestProbeSize(t *testing.T) {
+	size := NewPooledLocalCounterN(2)
+	size.Add(probeOccupied, 8)
+	size.Add(probeTombstones, 5)
+	if got := probeSize(&size); got != 3 {
+		t.Fatalf("size = %d, want 3", got)
+	}
+	size.Add(probeTombstones, 4)
+	if got := probeSize(&size); got != 0 {
+		t.Fatalf("negative sample returned %d, want 0", got)
+	}
+}
+
 func TestProbeShrinkLen(t *testing.T) {
 	const oldLen, floor = 1024, 128
 	const threshold = oldLen / shrinkFraction

@@ -407,8 +407,7 @@ func (m *V28Map[K, V]) stats() v28MapStats {
 	table := m.table.Load()
 	var occupied, tombstones uintptr
 	if table != nil {
-		occupied = table.size.Value(v28CntOccupied)
-		tombstones = table.size.Value(v28CntTombstones)
+		occupied, tombstones = table.size.ValuePair(v28CntOccupied, v28CntTombstones)
 	}
 	stats := v28MapStats{
 		Live:       occupied - tombstones,
@@ -461,9 +460,7 @@ func (m *V28Map[K, V]) Size() int {
 	if table == nil {
 		return 0
 	}
-	occupied := int(table.size.Value(v28CntOccupied))
-	tombstones := int(table.size.Value(v28CntTombstones))
-	return max(occupied-tombstones, 0)
+	return probeSize(&table.size)
 }
 
 func (m *V28Map[K, V]) Clear() {
@@ -1095,9 +1092,9 @@ func (m *V28Map[K, V]) tryResize(old *v28Table[K, V], occupied int) *v28Table[K,
 		return m.helpResize(old)
 	}
 
-	current := int(old.size.Value(v28CntOccupied))
-	live := current - int(old.size.Value(v28CntTombstones))
-	aggressive := occupied == probeLimitReached || v28EnableAggressiveGrow && current-occupied >= 2
+	current, tombstones := old.size.ValuePair(v28CntOccupied, v28CntTombstones)
+	live := int(current - tombstones)
+	aggressive := occupied == probeLimitReached || v28EnableAggressiveGrow && int(current)-occupied >= 2
 	nextLen, empty := probeResizeLen(old.bucketLen(), m.minLen, live,
 		aggressive, m.shrinkOn, v28CalcBucketLen, old.freezeAndCount, &old.allocating)
 	return m.startResize(old, nextLen, empty)

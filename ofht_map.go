@@ -513,9 +513,7 @@ func (m *OFHTMap[K, V]) Size() int {
 	if table == nil {
 		return 0
 	}
-	occupied := int(table.size.Value(ofhtCntOccupied))
-	tombstones := int(table.size.Value(ofhtCntTombstones))
-	return max(occupied-tombstones, 0)
+	return probeSize(&table.size)
 }
 
 // Clear clears all key-value pairs from the map.
@@ -915,15 +913,15 @@ func (m *OFHTMap[K, V]) tryResize(old *ofhtTable[K, V], occupied int) *ofhtTable
 		return m.helpResize(old)
 	}
 
-	current := int(old.size.Value(ofhtCntOccupied))
-	live := current - int(old.size.Value(ofhtCntTombstones))
-	aggressive := occupied == probeLimitReached || ofhtEnableAggressiveGrow && current-occupied >= 2
+	current, tombstones := old.size.ValuePair(ofhtCntOccupied, ofhtCntTombstones)
+	live := int(current - tombstones)
+	aggressive := occupied == probeLimitReached || ofhtEnableAggressiveGrow && int(current)-occupied >= 2
 	nextLen, empty := probeResizeLen(old.mask+1, m.minLen, live,
 		aggressive, m.shrinkOn, ofhtCalcSlotLen, old.freezeAndCount, &old.allocating)
 	// If one sample per P can fill the table to growCap, concurrent
 	// bursts can exhaust it again almost immediately after compaction.
 	// Grow one class even if most of the occupied slots are tombstones.
-	if aggressive && current >= old.growCap && old.stripeCap <= ofhtGrowCheckMask+1 {
+	if aggressive && int(current) >= old.growCap && old.stripeCap <= ofhtGrowCheckMask+1 {
 		nextLen = max(nextLen, (old.mask+1)<<1)
 	}
 	return m.startResize(old, nextLen, empty)

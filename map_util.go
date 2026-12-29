@@ -229,6 +229,12 @@ func probeResizeChunks(length, cpus, minChunk uintptr) (uint32, uintptr) {
 	return 1 << shift, length >> shift
 }
 
+// Writers can update different stripes, so clamp only the final difference.
+func probeSize(size *PooledLocalCounterN) int {
+	occupied, tombstones := size.ValuePair(probeOccupied, probeTombstones)
+	return max(int(occupied-tombstones), 0)
+}
+
 // Reusing a tombstone can make a hot key hit the same sample repeatedly.
 // Avoid a global sum while the local stripe still looks dense. Updates
 // can run on different Ps, so only use this as a hint.
@@ -247,9 +253,9 @@ func probeShrinkLen(
 		return 0, false
 	}
 	threshold := oldLen * lanes / shrinkFraction
+	occupied, tombstones := size.ValuePair(probeOccupied, probeTombstones)
 	// An inconsistent negative sample wraps and skips this attempt.
-	if size.Value(probeOccupied)-size.Value(probeTombstones) >= threshold ||
-		!allocating.CompareAndSwap(0, probeAllocating) {
+	if occupied-tombstones >= threshold || !allocating.CompareAndSwap(0, probeAllocating) {
 		return 0, false
 	}
 	live := freezeAndCount()
