@@ -20,21 +20,23 @@ func (e *MapEntry[K, V]) Key() K {
 	return e.entry.key
 }
 
-// Value returns the entry's value. Returns zero value if not loaded.
+// Value returns the entry's current value. It starts at the zero value of V
+// if the key was absent and reflects any subsequent call to Update or Delete.
 //
 //go:nosplit
 func (e *MapEntry[K, V]) Value() V {
 	return e.entry.val
 }
 
-// Loaded reports whether the entry exists in the map.
+// Loaded reports whether the key was present when the callback began.
 //
 //go:nosplit
 func (e *MapEntry[K, V]) Loaded() bool {
 	return e.loaded
 }
 
-// Update sets the entry's value. Inserts it if not loaded, replaces if loaded.
+// Update sets the value to store when the callback returns.
+// If the key was absent, Update requests an insertion.
 //
 //go:nosplit
 func (e *MapEntry[K, V]) Update(value V) {

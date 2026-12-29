@@ -123,6 +123,18 @@ func main() {
             e.Update(e.Value() + 1)
         })
     })
+
+    // 7. By default, cc's hash maps use the int key itself as the initial hash.
+    // This is fast for sequential or uniformly random IDs.
+    var sequential cc.Map[int, int]
+
+    // If shared low bits (as in i << 12) cause IDs to cluster in a few
+    // buckets, try Go's built-in hasher for a more even distribution.
+    shifted := cc.NewMap[int, int](cc.WithBuiltInHasher[int]())
+    for i := range 1000 {
+        sequential.Store(i, i)
+        shifted.Store(i<<12, i)
+    }
 }
 ```
 

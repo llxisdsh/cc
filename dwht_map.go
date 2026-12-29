@@ -71,8 +71,8 @@ const (
 //   - Deleted slots remain tombstones. With same-key tombstone reuse enabled,
 //     only the original key may revive its tombstone. Reusing one for a
 //     different key could hide an equal key later in the probe sequence.
-//     Tombstones count as occupied until compaction. With [WithAutoShrink],
-//     deletions and insertion-triggered compaction may shrink a sparse table.
+//     Tombstones count as occupied until compaction. If [WithAutoShrink] is
+//     enabled, deletions and compaction during insertion may shrink a sparse table.
 //   - Probing is bounded by a per-table probeLimit. Exhausting it triggers a
 //     resize, and the published next-table limit is derived from the largest
 //     probe distance observed during copy.
@@ -244,7 +244,8 @@ func (m *DWHTMap[K, V]) init(cfg *MapConfig) {
 	m.table.Store(newDWHTTable[K, V](m.minLen))
 }
 
-// Load retrieves the value for a key.
+// Load returns the value for key and true if present.
+// Otherwise, it returns the zero value of V and false.
 func (m *DWHTMap[K, V]) Load(key K) (value V, ok bool) {
 	table := m.table.Load()
 	if table == nil {
@@ -285,7 +286,11 @@ func (m *DWHTMap[K, V]) Load(key K) (value V, ok bool) {
 	return *new(V), false
 }
 
-// Store sets the value for a key.
+// Store sets the value for key.
+//
+// Note: Store and other writes preserve the original key on update.
+// If +0 matches a stored -0, Range still yields -0. Reinserting after
+// deletion uses the new key.
 func (m *DWHTMap[K, V]) Store(key K, value V) {
 	table := m.table.Load()
 	if table == nil {
@@ -313,8 +318,8 @@ func (m *DWHTMap[K, V]) Store(key K, value V) {
 	}
 }
 
-// LoadOrStore returns the existing value for the key if present. Otherwise it
-// stores and returns the given value.
+// LoadOrStore returns the existing value for key, if any. Otherwise, it
+// stores and returns value. The loaded result reports whether key was present.
 func (m *DWHTMap[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 	table := m.table.Load()
 	if table == nil {
@@ -342,7 +347,8 @@ func (m *DWHTMap[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 	}
 }
 
-// LoadAndUpdate retrieves the value for a key and updates it if the key exists.
+// LoadAndUpdate replaces the value for key if present. It returns the
+// previous value and reports whether key was present.
 func (m *DWHTMap[K, V]) LoadAndUpdate(key K, value V) (previous V, loaded bool) {
 	table := m.table.Load()
 	if table == nil {
@@ -370,7 +376,7 @@ func (m *DWHTMap[K, V]) LoadAndUpdate(key K, value V) (previous V, loaded bool) 
 	}
 }
 
-// Delete removes the value for a key.
+// Delete removes key from the map if present.
 func (m *DWHTMap[K, V]) Delete(key K) {
 	table := m.table.Load()
 	if table == nil {
@@ -398,7 +404,8 @@ func (m *DWHTMap[K, V]) Delete(key K) {
 	}
 }
 
-// LoadAndDelete retrieves the value for a key and deletes it from the map.
+// LoadAndDelete removes key and returns its previous value, if any.
+// The loaded result reports whether key was present.
 func (m *DWHTMap[K, V]) LoadAndDelete(key K) (previous V, loaded bool) {
 	table := m.table.Load()
 	if table == nil {
@@ -426,7 +433,8 @@ func (m *DWHTMap[K, V]) LoadAndDelete(key K) (previous V, loaded bool) {
 	}
 }
 
-// CompareAndSwap atomically replaces an existing value with a new value.
+// CompareAndSwap atomically replaces the value for key with new if the
+// current value matches old. It reports whether the swap succeeded.
 func (m *DWHTMap[K, V]) CompareAndSwap(key K, old V, new V) bool {
 	table := m.table.Load()
 	if table == nil {
@@ -466,7 +474,8 @@ func (m *DWHTMap[K, V]) CompareAndSwap(key K, old V, new V) bool {
 	}
 }
 
-// CompareAndDelete atomically deletes an existing entry.
+// CompareAndDelete atomically removes key if its value matches old.
+// It reports whether the deletion succeeded.
 func (m *DWHTMap[K, V]) CompareAndDelete(key K, old V) bool {
 	table := m.table.Load()
 	if table == nil {
@@ -505,9 +514,10 @@ func (m *DWHTMap[K, V]) CompareAndDelete(key K, old V) bool {
 	}
 }
 
-// Range iterates weakly over the table pointer observed at entry.
-// It does not help an in-flight resize and may miss entries inserted into a
-// next table after this call starts.
+// Range calls yield for each key-value pair until yield returns false.
+//
+// Note: Range scans the table it starts with. It does not help with a
+// concurrent resize and may miss entries inserted into the new table.
 func (m *DWHTMap[K, V]) Range(yield func(K, V) bool) {
 	table := m.table.Load()
 	if table == nil {
@@ -553,7 +563,7 @@ func (m *DWHTMap[K, V]) rangeChecked(table *dwhtTable[K, V], yield func(K, V) bo
 	}
 }
 
-// All returns an iterator function for use with range-over-func.
+// All returns an iterator over the key-value pairs visited by [DWHTMap.Range].
 //
 //go:nosplit
 func (m *DWHTMap[K, V]) All() func(yield func(K, V) bool) {
@@ -569,7 +579,7 @@ func (m *DWHTMap[K, V]) Size() int {
 	return probeSize(&table.size)
 }
 
-// Clear clears all key-value pairs from the map.
+// Clear removes all entries from the map.
 func (m *DWHTMap[K, V]) Clear() {
 	table := m.table.Load()
 	if table == nil {

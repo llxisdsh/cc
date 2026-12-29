@@ -257,13 +257,14 @@ func purgeLocks[K cmp.Ordered, V any](prevs *skipNodeArray[K, V], top int) {
 	}
 }
 
-// Store places a key-value mapping into the structure.
+// Store sets the value for key.
 //
-// Concurrency note: concurrent Store calls for the same key use
-// last-writer-wins semantics without mutual exclusion. Both writers
-// may read the old value and overwrite it. This is safe at the
-// pointer level (storePtr uses atomic.StorePointer) but the caller
-// should not rely on read-modify-write atomicity.
+// Notes:
+//   - Concurrent stores to the same key use last-writer-wins semantics.
+//     A separate load followed by a store is not an atomic update.
+//   - Store and other writes preserve the original key on update. For example,
+//     if +0 matches a stored -0, Range still yields -0. Reinserting after
+//     deletion uses the new key.
 func (s *SkipMap[K, V]) Store(key K, value V) {
 	head := s.ensureHead()
 	lvl := s.randomLevel()
@@ -312,7 +313,8 @@ func (s *SkipMap[K, V]) Store(key K, value V) {
 	}
 }
 
-// Load retrieves a mapping. Returns zero value and false if missing.
+// Load returns the value for key and true if present.
+// Otherwise, it returns the zero value of V and false.
 func (s *SkipMap[K, V]) Load(key K) (value V, ok bool) {
 	curr := s.loadHead()
 	if curr == nil {
@@ -361,12 +363,13 @@ func (s *SkipMap[K, V]) loadNode(key K) *skipNode[K, V] {
 	return nil
 }
 
-// Delete eliminates a mapping without returning it.
+// Delete removes key from the map if present.
 func (s *SkipMap[K, V]) Delete(key K) {
 	s.LoadAndDelete(key)
 }
 
-// LoadAndDelete ensures the removal of a mapping and returns it.
+// LoadAndDelete removes key and returns its previous value, if any.
+// The loaded result reports whether key was present.
 func (s *SkipMap[K, V]) LoadAndDelete(key K) (value V, loaded bool) {
 	var prevs skipNodeArray[K, V]
 	return s.loadAndDelete(key, nil, &prevs)
@@ -488,12 +491,17 @@ func (s *SkipMap[K, V]) computeNode(node *skipNode[K, V], nanPrevs *skipNodeArra
 	return more
 }
 
-// LoadOrStore updates value if identical key misses in mapping.
+// LoadOrStore returns the existing value for key, if any. Otherwise, it
+// stores and returns value. The loaded result reports whether key was present.
 func (s *SkipMap[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 	return s.LoadOrStoreFn(key, func() V { return value })
 }
 
-// LoadOrStoreFn operates analogously to LoadOrStore but fetches assignment lazily.
+// LoadOrStoreFn is like [SkipMap.LoadOrStore] but calls newValFn
+// only if key is absent.
+//
+// Note: newValFn runs with predecessor nodes locked. Keep it short and
+// return normally to release the locks.
 func (s *SkipMap[K, V]) LoadOrStoreFn(key K, newValFn func() V) (actual V, loaded bool) {
 	head := s.ensureHead()
 
@@ -553,7 +561,8 @@ func (s *SkipMap[K, V]) LoadOrStoreFn(key K, newValFn func() V) (actual V, loade
 	}
 }
 
-// Range interates cleanly over active mappings.
+// Range calls yield for each key-value pair in ascending key order.
+// It stops when yield returns false.
 func (s *SkipMap[K, V]) Range(yield func(key K, value V) bool) {
 	head := s.loadHead()
 	if head == nil {
@@ -573,14 +582,14 @@ func (s *SkipMap[K, V]) Range(yield func(key K, value V) bool) {
 	}
 }
 
-// All supports newer loop conventions in the idiomatic framework layout.
+// All returns an iterator over the key-value pairs visited by [SkipMap.Range].
 //
 //go:nosplit
 func (s *SkipMap[K, V]) All() func(yield func(K, V) bool) {
 	return s.Range
 }
 
-// Size retrieves mapping magnitudes.
+// Size returns the approximate number of entries in the map.
 //
 //go:nosplit
 func (s *SkipMap[K, V]) Size() int {

@@ -65,11 +65,8 @@ type funnelBucket struct {
 	entries [fEntriesPerBucket]unsafe.Pointer // [*entryNoHash or *entryWithHash]
 }
 
-// NewFunnelMap creates a new FunnelMap instance. Direct initialization is also
-// supported.
-//
-// Parameters:
-//   - options: configuration options (WithCapacity, WithKeyHasher, etc.)
+// NewFunnelMap creates an empty [FunnelMap] with the given options.
+// The zero value of FunnelMap is ready to use with the default settings.
 func NewFunnelMap[K cmp.Ordered, V any](
 	options ...func(*MapConfig),
 ) *FunnelMap[K, V] {
@@ -135,7 +132,8 @@ func newFunnelTable[K cmp.Ordered, V any](tableLen uintptr) *funnelTable[K, V] {
 	return table
 }
 
-// Load retrieves a value for the given key.
+// Load returns the value for key and true if present.
+// Otherwise, it returns the zero value of V and false.
 //
 //go:nosplit
 func (m *FunnelMap[K, V]) Load(key K) (value V, ok bool) {
@@ -181,7 +179,11 @@ func (m *FunnelMap[K, V]) Load(key K) (value V, ok bool) {
 	return *new(V), false
 }
 
-// Store inserts or updates a key-value pair.
+// Store sets the value for key.
+//
+// Note: Store and other writes preserve the original key on update.
+// If +0 matches a stored -0, Range still yields -0. Reinserting after
+// deletion uses the new key.
 func (m *FunnelMap[K, V]) Store(key K, value V) {
 	table := (*funnelTable[K, V])(loadPtr(&m.table))
 	if table == nil {
@@ -351,27 +353,22 @@ slowPath:
 	}
 }
 
-// Delete removes a key-value pair.
+// Delete removes key from the map if present.
 func (m *FunnelMap[K, V]) Delete(key K) {
 	m.compute(&key, nil, nil, computeSkipIfNotFound|computeUsesValue)
 }
 
-// LoadOrStore retrieves an existing value or stores a new one if the key
-// doesn't exist.
+// LoadOrStore returns the existing value for key, if any. Otherwise, it
+// stores and returns value. The loaded result reports whether key was present.
 func (m *FunnelMap[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 	return m.compute(&key, &value, nil, computeInit|computeSkipIfFound|computeUsesValue)
 }
 
-// LoadOrStoreFn returns the existing value for the key if
-// present. Otherwise, it tries to compute the value using the
-// provided function and, if successful, stores and returns
-// the computed value. The loaded result is true if the value was
-// loaded, or false if computed.
+// LoadOrStoreFn is like [FunnelMap.LoadOrStore] but calls newValueFn
+// only if key is absent.
 //
-// This call locks a hash table bucket while the compute function
-// is executed. It means that modifications on other entries in
-// the bucket will be blocked until the newValueFn executes. Consider
-// this when the function includes long-running operations.
+// Note: newValueFn runs under the root bucket lock. Keep it short and
+// return normally to release the lock.
 func (m *FunnelMap[K, V]) LoadOrStoreFn(
 	key K,
 	newValueFn func() V,
@@ -385,34 +382,26 @@ func (m *FunnelMap[K, V]) LoadOrStoreFn(
 	return m.compute(&key, nil, fn, computeInit|computeSkipIfFound)
 }
 
-// LoadAndUpdate retrieves the value associated with the given key and updates
-// it if the key exists.
-//
-// Parameters:
-//   - key: The key to look up in the map.
-//   - value: The new value to set if the key exists.
-//
-// Returns:
-//   - previous: The loaded value associated with the key (if it existed),
-//     otherwise a zero-value of V.
-//   - loaded: True if the key existed and the value was updated,
-//     false otherwise.
+// LoadAndUpdate replaces the value for key if present. It returns the
+// previous value and reports whether key was present.
 func (m *FunnelMap[K, V]) LoadAndUpdate(key K, value V) (previous V, loaded bool) {
 	return m.compute(&key, &value, nil, computeSkipIfNotFound|computeUsesValue)
 }
 
-// LoadAndDelete retrieves the value for a key and deletes it from the map.
+// LoadAndDelete removes key and returns its previous value, if any.
+// The loaded result reports whether key was present.
 func (m *FunnelMap[K, V]) LoadAndDelete(key K) (previous V, loaded bool) {
 	return m.compute(&key, nil, nil, computeSkipIfNotFound|computeUsesValue)
 }
 
-// Swap stores a key-value pair and returns the previous value if any.
+// Swap stores value for key and returns the previous value, if any.
+// The loaded result reports whether key was present.
 func (m *FunnelMap[K, V]) Swap(key K, value V) (previous V, loaded bool) {
 	return m.compute(&key, &value, nil, computeInit|computeUsesValue)
 }
 
-// CompareAndSwap atomically replaces an existing value with a new value.
-// If the existing value matches the expected value.
+// CompareAndSwap atomically replaces the value for key with new if the
+// current value matches old. It reports whether the swap succeeded.
 func (m *FunnelMap[K, V]) CompareAndSwap(key K, old V, new V) (swapped bool) {
 	table := (*funnelTable[K, V])(loadPtr(&m.table))
 	if table == nil {
@@ -441,8 +430,8 @@ func (m *FunnelMap[K, V]) CompareAndSwap(key K, old V, new V) (swapped bool) {
 	return swapped
 }
 
-// CompareAndDelete atomically deletes an existing entry.
-// If its value matches the expected value.
+// CompareAndDelete atomically removes key if its value matches old.
+// It reports whether the deletion succeeded.
 func (m *FunnelMap[K, V]) CompareAndDelete(key K, old V) (deleted bool) {
 	table := (*funnelTable[K, V])(loadPtr(&m.table))
 	if table == nil {
@@ -471,31 +460,20 @@ func (m *FunnelMap[K, V]) CompareAndDelete(key K, old V) (deleted bool) {
 	return deleted
 }
 
-// Compute performs a compute-style, atomic update for the given key.
+// Compute calls fn even if key is absent and applies the change atomically.
+// Use [MapEntry.Update] or [MapEntry.Delete] to change the entry. Calling
+// neither leaves it unchanged.
 //
-// Concurrency model:
-//   - Acquires the root-bucket lock to serialize write/resize cooperation.
-//   - If a resize is observed, cooperates to finish copying and restarts on
-//     the latest table.
+// Compute returns the resulting value, or the zero value of V if the key
+// is absent afterward. The loaded result reports whether key was present
+// before fn ran.
 //
-// Callback signature:
-//
-//		fn(e *MapEntry[K, V])
-//
-//	  - Use e.Loaded() and e.Value() to inspect the current state
-//	  - Use e.Update(newV) to upsert; Use e.Delete() to remove
-//
-// Parameters:
-//
-//   - key: The key to process
-//   - fn: Callback function (called regardless of value existence)
-//
-// Returns:
-//   - actual: The value as returned by the callback.
-//   - loaded: True if the key existed before the callback, false otherwise.
-//
-// fn must return normally to release the root lock. Recover inside fn
-// if needed.
+// Notes:
+//   - fn runs under the root bucket lock. Keep it short and avoid writes
+//     to the same map from fn.
+//   - fn must return normally. Recover inside fn if needed. A panic that
+//     escapes fn leaves the bucket locked; recovery outside Compute does not
+//     release the lock or roll back changes.
 func (m *FunnelMap[K, V]) Compute(
 	key K,
 	fn func(e *MapEntry[K, V]),
@@ -776,12 +754,10 @@ slowPath:
 	}
 }
 
-// Range iterates all entries.
-// Notes:
-//   - The iteration directly traverses bucket data. The data is not guaranteed
-//     to be real-time but provides eventual consistency.
-//     In extreme cases, the same value may be traversed twice
-//     (if it gets deleted and re-added later during iteration).
+// Range calls yield for each key-value pair until yield returns false.
+//
+// Note: Range does not take a snapshot. Concurrent changes may or may not
+// be visible. A key deleted and reinserted during iteration may appear twice.
 func (m *FunnelMap[K, V]) Range(yield func(key K, value V) bool) {
 	table := (*funnelTable[K, V])(loadPtr(&m.table))
 	if table == nil {
@@ -810,8 +786,7 @@ func (m *FunnelMap[K, V]) Range(yield func(key K, value V) bool) {
 	table.overflow.Range(yield)
 }
 
-// All returns an iterator function for use with range-over-func.
-// It provides the same functionality as Range but in iterator form.
+// All returns an iterator over the key-value pairs visited by [FunnelMap.Range].
 //
 //go:nosplit
 func (m *FunnelMap[K, V]) All() func(yield func(K, V) bool) {
@@ -853,41 +828,29 @@ func (m *FunnelMap[K, V]) ToMap(limit ...int) map[K]V {
 	return a
 }
 
-// Entries returns an iterator function for use with range-over-func.
-// It provides the same functionality as ComputeRange but in iterator form.
+// Entries returns [FunnelMap.ComputeRange] as an iterator.
+// The same callback restrictions apply to the loop body.
 //
 //go:nosplit
 func (m *FunnelMap[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 	return m.ComputeRange
 }
 
-// ComputeRange iterates all entries and applies a user callback.
+// ComputeRange calls yield for each entry. Use [MapEntry.Update] or
+// [MapEntry.Delete] to change the current entry. Returning false stops the
+// scan after applying the change.
 //
-// Callback signature:
+// Concurrency and consistency:
+//   - The root bucket stays locked while yield runs and its change is
+//     applied, including for overflow entries.
+//   - After a resize, the scan resumes at the first unvisited root or
+//     overflow node. Earlier callbacks are not replayed.
+//   - Concurrent changes may or may not be visible. A NaN key or a key
+//     containing NaN may be skipped if a concurrent resize moves it.
+//   - If [WithAutoShrink] is enabled, deletions from the current table may
+//     trigger one shrink after the scan.
 //
-//		yield(e *MapEntry[K, V]) bool
-//
-//	  - e.Update(newV): update the entry to newV
-//	  - e.Delete(): delete the entry
-//	  - default (no op): keep the entry unchanged
-//	  - return true to continue; return false to stop iteration
-//
-// Concurrency & consistency:
-//   - Allows concurrent writers during iteration.
-//   - Holds the root lock while calling yield and applying its change to
-//     an inline entry or an overflow node. yield must return normally.
-//   - After a resize, continues from the first unvisited root or overflow
-//     node. A table change does not replay earlier callbacks.
-//   - Provides weakly consistent iteration: entries may be updated, added,
-//     or removed concurrently, and may or may not be observed. A NaN key or
-//     a key containing NaN moved by a concurrent resize may be skipped.
-//   - With [WithAutoShrink], deletions on the current table may trigger one
-//     shrink after the scan.
-//
-// Parameters:
-//   - yield: user function applied to each key-value pair.
-//
-// Recommendation: keep yield lightweight to reduce lock hold time.
+// Note: Keep yield short. It must return normally to release the root bucket lock.
 func (m *FunnelMap[K, V]) ComputeRange(yield func(e *MapEntry[K, V]) bool) {
 	table := (*funnelTable[K, V])(loadPtr(&m.table))
 	if table == nil {
@@ -1128,7 +1091,7 @@ func (m *FunnelMap[K, V]) shrinkIfNeeded(table *funnelTable[K, V], mode int) {
 	}
 }
 
-// Clear clears all key-value pairs from the map.
+// Clear removes all entries from the map.
 func (m *FunnelMap[K, V]) Clear() {
 	table := (*funnelTable[K, V])(loadPtr(&m.table))
 	if table == nil {
@@ -1227,16 +1190,13 @@ func (m *FunnelMap[K, V]) doResize(
 	}
 }
 
-// CloneTo copies all key-value pairs from this map to the destination map.
-// The destination map is cleared before copying.
-//
-// Parameters:
-//   - clone: The destination map to copy into. Must not be nil.
+// CloneTo clears clone, then copies the map's configuration and entries
+// into it. If the source is uninitialized, CloneTo only clears clone.
 //
 // Notes:
-//   - This operation is not atomic with respect to concurrent modifications.
-//   - The destination map will have the same configuration as the source.
-//   - The destination map is cleared before copying to ensure a clean state.
+//   - clone must be non-nil and distinct from the source. Do not access
+//     clone concurrently with the copy.
+//   - The copy is not an atomic snapshot of the source.
 func (m *FunnelMap[K, V]) CloneTo(clone *FunnelMap[K, V]) {
 	clone.Clear()
 	table := (*funnelTable[K, V])(loadPtr(&m.table))

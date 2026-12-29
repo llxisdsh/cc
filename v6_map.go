@@ -104,8 +104,8 @@ const (
 // [OFHTMap], V6 uses SeqLockSlot to keep key/value reads within the
 // version-checked window on weakly ordered architectures.
 //
-// With [WithAutoShrink], deletions and insertion-triggered tombstone
-// compaction may shrink a sparse table.
+// If [WithAutoShrink] is enabled, deletions and tombstone compaction
+// during insertion may shrink a sparse table.
 //
 // Integer keys use the fast integer hash path. Other comparable key shapes
 // keep Go's built-in hasher to preserve == semantics. Use [WithKeyHasherUnsafe]
@@ -212,8 +212,8 @@ type v6Entry[K comparable, V any] struct {
 	val V
 }
 
-// NewV6Map creates a new V6Map instance. Direct zero-value initialization is
-// also supported.
+// NewV6Map creates an empty [V6Map] with the given options.
+// The zero value of V6Map is ready to use with the default settings.
 func NewV6Map[K comparable, V any](options ...func(*MapConfig)) *V6Map[K, V] {
 	var cfg MapConfig
 	for _, o := range options {
@@ -247,7 +247,8 @@ func (m *V6Map[K, V]) init(cfg *MapConfig) {
 	m.table.Store(newV6Table[K, V](m.minLen))
 }
 
-// Load returns the value stored for key, if any.
+// Load returns the value for key and true if present.
+// Otherwise, it returns the zero value of V and false.
 func (m *V6Map[K, V]) Load(key K) (value V, ok bool) {
 	table := m.table.Load()
 	if table == nil {
@@ -293,22 +294,25 @@ func (m *V6Map[K, V]) Load(key K) (value V, ok bool) {
 	return *new(V), false
 }
 
-// Store inserts or replaces the value for key.
+// Store sets the value for key.
+//
+// Note: Store and other writes preserve the original key on update.
+// If +0 matches a stored -0, Range still yields -0. Reinserting after
+// deletion uses the new key.
 func (m *V6Map[K, V]) Store(key K, value V) {
 	m.store(&key, &value, false)
 }
 
-// LoadOrStore returns the existing value for the key if present.
-// Otherwise, it stores and returns the given value.
-// The loaded result is true if the value was loaded, false if stored.
+// LoadOrStore returns the existing value for key, if any. Otherwise, it
+// stores and returns value. The loaded result reports whether key was present.
 func (m *V6Map[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 	return m.store(&key, &value, true)
 }
 
-// LoadOrStoreFn loads the value for a key if present.
-// Otherwise, it stores and returns the value returned by valueFn.
-// The loaded result is true if the value was loaded, false if stored.
-// valueFn is only invoked when the key is absent.
+// LoadOrStoreFn is like [V6Map.LoadOrStore] but calls valueFn
+// only if key is absent.
+//
+// Note: The callback restrictions of [V6Map.Compute] also apply to valueFn.
 func (m *V6Map[K, V]) LoadOrStoreFn(
 	key K,
 	valueFn func() V,
@@ -322,8 +326,8 @@ func (m *V6Map[K, V]) LoadOrStoreFn(
 	return m.computeEntry(&key, fn, computeInit|computeSkipIfFound)
 }
 
-// Swap stores value for key and returns the previous value if any.
-// The loaded result reports whether the key was present.
+// Swap stores value for key and returns the previous value, if any.
+// The loaded result reports whether key was present.
 func (m *V6Map[K, V]) Swap(key K, value V) (previous V, loaded bool) {
 	actual, loaded := m.store(&key, &value, false)
 	if !loaded {
@@ -332,25 +336,25 @@ func (m *V6Map[K, V]) Swap(key K, value V) (previous V, loaded bool) {
 	return actual, true
 }
 
-// LoadAndUpdate replaces the value for an existing key and returns the previous
-// value. It leaves the map unchanged when key is absent.
+// LoadAndUpdate replaces the value for key if present. It returns the
+// previous value and reports whether key was present.
 func (m *V6Map[K, V]) LoadAndUpdate(key K, value V) (previous V, loaded bool) {
 	return m.update(&key, &value)
 }
 
-// LoadAndDelete deletes the value for key and returns the previous value, if
-// present.
+// LoadAndDelete removes key and returns its previous value, if any.
+// The loaded result reports whether key was present.
 func (m *V6Map[K, V]) LoadAndDelete(key K) (previous V, loaded bool) {
 	return m.delete(&key, true)
 }
 
-// Delete removes the value for key, if any.
+// Delete removes key from the map if present.
 func (m *V6Map[K, V]) Delete(key K) {
 	m.delete(&key, false)
 }
 
-// CompareAndSwap replaces the value for key only when the current value equals
-// old. It returns whether the replacement happened.
+// CompareAndSwap atomically replaces the value for key with new if the
+// current value matches old. It reports whether the swap succeeded.
 func (m *V6Map[K, V]) CompareAndSwap(key K, old V, new V) (swapped bool) {
 	if m.table.Load() == nil {
 		return false
@@ -378,8 +382,8 @@ func (m *V6Map[K, V]) CompareAndSwap(key K, old V, new V) (swapped bool) {
 	return swapped
 }
 
-// CompareAndDelete deletes key only when the current value equals old. It
-// returns whether the deletion happened.
+// CompareAndDelete atomically removes key if its value matches old.
+// It reports whether the deletion succeeded.
 func (m *V6Map[K, V]) CompareAndDelete(key K, old V) (deleted bool) {
 	if m.table.Load() == nil {
 		return false
@@ -407,26 +411,20 @@ func (m *V6Map[K, V]) CompareAndDelete(key K, old V) (deleted bool) {
 	return deleted
 }
 
-// Compute performs a compute-style, atomic update for the given key.
+// Compute calls fn even if key is absent and applies the change atomically.
+// Use [MapEntry.Update] or [MapEntry.Delete] to change the entry. Calling
+// neither leaves it unchanged.
 //
-// Callback signature:
-//
-//		fn(e *MapEntry[K, V])
-//
-//	  - Use e.Loaded() and e.Value() to inspect the current state
-//	  - Use e.Update(newV) to upsert; Use e.Delete() to remove
-//
-// The callback runs inside the bucket's short write window; keep it
-// lightweight and do not call other operations on the same map from it.
+// Compute returns the resulting value, or the zero value of V if the key
+// is absent afterward. The loaded result reports whether key was present
+// before fn ran.
 //
 // Notes:
-//   - Ending the write window is not deferred for performance. fn must return
-//     normally; recover inside fn if needed, not around Compute. Recovery does not
-//     roll back entry changes. An escaping panic leaves the bucket write-locked.
-//
-// Returns:
-//   - actual: the current value in the map after the operation
-//   - loaded: true if the key existed before the operation
+//   - fn runs inside the bucket's write window. Keep it short and do not
+//     call back into the same map from fn.
+//   - fn must return normally. Recover inside fn if needed. A panic that
+//     escapes fn leaves the bucket write-locked; recovery outside Compute
+//     does not release the lock or roll back changes.
 func (m *V6Map[K, V]) Compute(key K, fn func(e *MapEntry[K, V])) (actual V, loaded bool) {
 	return m.computeEntry(&key, fn, computeInit)
 }
@@ -521,7 +519,7 @@ func (m *V6Map[K, V]) Range(yield func(K, V) bool) {
 	}
 }
 
-// All returns Range as a range-over-func iterator.
+// All returns an iterator over the key-value pairs visited by [V6Map.Range].
 func (m *V6Map[K, V]) All() func(yield func(K, V) bool) {
 	return m.Range
 }
@@ -547,38 +545,29 @@ func (m *V6Map[K, V]) ToMap(limit ...int) map[K]V {
 	return a
 }
 
-// Entries returns an iterator function for use with range-over-func.
-// It provides the same functionality as ComputeRange but in iterator form.
+// Entries returns [V6Map.ComputeRange] as an iterator.
+// The same callback restrictions apply to the loop body.
 //
 //go:nosplit
 func (m *V6Map[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 	return m.ComputeRange
 }
 
-// ComputeRange iterates all entries and applies a user callback.
+// ComputeRange calls yield for each entry. Use [MapEntry.Update] or
+// [MapEntry.Delete] to change the current entry. Returning false stops the
+// scan after applying the change.
 //
-// Callback signature:
+// Concurrency and consistency:
+//   - Readers and writers of the same bucket spin while yield runs.
+//   - After a resize, compaction, or [V6Map.Rebuild], the scan resumes at
+//     the first unvisited bucket. Earlier callbacks are not replayed.
+//   - Concurrent changes may or may not be visible. A NaN key or a key
+//     containing NaN may be skipped if a concurrent resize moves it.
+//   - If [WithAutoShrink] is enabled, deletions from the current table may
+//     trigger one shrink after the scan. [MapRebuild.ComputeRange] skips it.
 //
-//		yield(e *MapEntry[K, V]) bool
-//
-//	  - e.Update(newV): update the entry to newV
-//	  - e.Delete(): delete the entry
-//	  - default (no op): keep the entry unchanged
-//	  - return true to continue; return false to stop iteration
-//
-// Concurrency & consistency:
-//   - Allows concurrent writers during iteration.
-//   - The callback runs inside the bucket's write window: concurrent readers
-//     and writers of that bucket spin until the window closes. Keep yield
-//     short and return normally to close the window. Do not call back into
-//     the same map from yield.
-//   - After a resize, compaction or [V6Map.Rebuild], continues from the first
-//     unvisited bucket. A table change does not replay earlier callbacks.
-//   - Provides weakly consistent iteration: entries may be updated, added,
-//     or removed concurrently, and may or may not be observed. A NaN key or
-//     a key containing NaN moved by a concurrent resize may be skipped.
-//   - With [WithAutoShrink], deletions on the current table may trigger one
-//     shrink after the scan. [MapRebuild.ComputeRange] skips this step.
+// Note: Keep yield short and return normally to close the bucket's write
+// window. Do not call back into the same map from yield.
 func (m *V6Map[K, V]) ComputeRange(yield func(e *MapEntry[K, V]) bool) {
 	m.computeRange(yield, false)
 }
@@ -858,21 +847,15 @@ func (m *V6Map[K, V]) Clear() {
 	}
 }
 
-// Rebuild performs a map rebuild operation with the given function.
-// New public writers wait while the rebuild state is active; concurrent readers
-// are allowed. Writers that already entered before the state was installed may
-// finish on their captured table.
-//
-// Parameters:
-//   - fn: The function to execute during rebuild.
-//     It receives a MapRebuild instance.
+// Rebuild runs fn while new writers wait. Readers can observe intermediate
+// changes. Writers that entered before the rebuild began may finish on the
+// previous table.
 //
 // Notes:
-//   - You must use the `m *MapRebuild[K, V]` parameter passed to `fn` for
-//     processing. Do not call methods on the Map instance directly, as this
-//     may cause deadlocks.
-//   - fn must return normally. An escaping panic leaves the rebuild active;
-//     recovery outside Rebuild does not release it or roll back changes.
+//   - Use the [MapRebuild] passed to fn. Calling methods on the original map
+//     from fn can deadlock.
+//   - fn must return normally. A panic that escapes fn leaves the rebuild
+//     active. Recovery outside Rebuild does not release it or undo changes.
 func (m *V6Map[K, V]) Rebuild(fn func(m *MapRebuild[K, V])) {
 	for {
 		if rs := m.rs.Load(); rs != nil {
@@ -1519,16 +1502,13 @@ func (m *V6Map[K, V]) tryResizeLen(old *v6Table[K, V], nextLen uintptr) *v6Table
 	return m.startResize(old, nextLen, empty)
 }
 
-// CloneTo copies all key-value pairs from this map to the destination map.
-// The destination map is cleared before copying.
-//
-// Parameters:
-//   - clone: The destination map to copy into. Must not be nil.
+// CloneTo clears clone, then copies the map's configuration and entries
+// into it. If the source is uninitialized, CloneTo only clears clone.
 //
 // Notes:
-//   - This operation is not atomic with respect to concurrent modifications.
-//   - The destination map will have the same configuration as the source.
-//   - The destination map is cleared before copying to ensure a clean state.
+//   - clone must be non-nil and distinct from the source. Do not access
+//     clone concurrently with the copy.
+//   - The copy is not an atomic snapshot of the source.
 func (m *V6Map[K, V]) CloneTo(clone *V6Map[K, V]) {
 	clone.Clear()
 	table := m.table.Load()

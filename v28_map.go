@@ -80,8 +80,8 @@ const (
 // Reads use a bucket version snapshot; writes publish through a short
 // per-bucket writing window, and resize freezes old buckets before copying them.
 //
-// With [WithAutoShrink], deletions and insertion-triggered tombstone
-// compaction may shrink a sparse table.
+// If [WithAutoShrink] is enabled, deletions and tombstone compaction
+// during insertion may shrink a sparse table.
 type V28Map[K comparable, V any] struct {
 	_         noCopy
 	table     atomic.Pointer[v28Table[K, V]]
@@ -137,6 +137,7 @@ type v28Entry[K comparable, V any] struct {
 	val V
 }
 
+// NewV28Map creates an empty [V28Map] with the given options.
 func NewV28Map[K comparable, V any](options ...func(*MapConfig)) *V28Map[K, V] {
 	var cfg MapConfig
 	for _, o := range options {
@@ -171,6 +172,8 @@ func (m *V28Map[K, V]) init(cfg *MapConfig) {
 	m.table.Store(newV28Table[K, V](m.minLen))
 }
 
+// Load returns the value for key and true if present.
+// Otherwise, it returns the zero value of V and false.
 func (m *V28Map[K, V]) Load(key K) (value V, ok bool) {
 	table := m.table.Load()
 	if table == nil {
@@ -218,26 +221,40 @@ func (m *V28Map[K, V]) Load(key K) (value V, ok bool) {
 	return *new(V), false
 }
 
+// Store sets the value for key.
+//
+// Note: Store and other writes preserve the original key on update.
+// If +0 matches a stored -0, Range still yields -0. Reinserting after
+// deletion uses the new key.
 func (m *V28Map[K, V]) Store(key K, value V) {
 	m.store(&key, &value, false)
 }
 
+// LoadOrStore returns the existing value for key, if any. Otherwise, it
+// stores and returns value. The loaded result reports whether key was present.
 func (m *V28Map[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 	return m.store(&key, &value, true)
 }
 
+// LoadAndUpdate replaces the value for key if present. It returns the
+// previous value and reports whether key was present.
 func (m *V28Map[K, V]) LoadAndUpdate(key K, value V) (previous V, loaded bool) {
 	return m.update(noEscape(&key), &value)
 }
 
+// LoadAndDelete removes key and returns its previous value, if any.
+// The loaded result reports whether key was present.
 func (m *V28Map[K, V]) LoadAndDelete(key K) (previous V, loaded bool) {
 	return m.delete(noEscape(&key), true)
 }
 
+// Delete removes key from the map if present.
 func (m *V28Map[K, V]) Delete(key K) {
 	m.delete(noEscape(&key), false)
 }
 
+// CompareAndSwap atomically replaces the value for key with new if the
+// current value matches old. It reports whether the swap succeeded.
 func (m *V28Map[K, V]) CompareAndSwap(key K, old V, new V) bool {
 	table := m.table.Load()
 	if table == nil {
@@ -275,6 +292,8 @@ func (m *V28Map[K, V]) CompareAndSwap(key K, old V, new V) bool {
 	}
 }
 
+// CompareAndDelete atomically removes key if its value matches old.
+// It reports whether the deletion succeeded.
 func (m *V28Map[K, V]) CompareAndDelete(key K, old V) bool {
 	table := m.table.Load()
 	if table == nil {
@@ -312,6 +331,20 @@ func (m *V28Map[K, V]) CompareAndDelete(key K, old V) bool {
 	}
 }
 
+// Compute calls fn even if key is absent and applies the change atomically.
+// Use [MapEntry.Update] or [MapEntry.Delete] to change the entry. Calling
+// neither leaves it unchanged.
+//
+// Compute returns the resulting value, or the zero value of V if the key
+// is absent afterward. The loaded result reports whether key was present
+// before fn ran.
+//
+// Notes:
+//   - fn runs inside the bucket's write window. Keep it short and do not
+//     call back into the same map from fn.
+//   - fn must return normally. Recover inside fn if needed. A panic that
+//     escapes fn leaves the bucket write-locked; recovery outside Compute
+//     does not release the lock or roll back changes.
 func (m *V28Map[K, V]) Compute(key K, fn func(e *MapEntry[K, V])) (actual V, loaded bool) {
 	table := m.table.Load()
 	if table == nil {
@@ -343,6 +376,10 @@ func (m *V28Map[K, V]) Compute(key K, fn func(e *MapEntry[K, V])) (actual V, loa
 	}
 }
 
+// Range calls yield for each key-value pair until yield returns false.
+//
+// Note: Range scans the table it starts with. It does not help with a
+// concurrent resize and may miss entries inserted into the new table.
 func (m *V28Map[K, V]) Range(yield func(K, V) bool) {
 	table := m.table.Load()
 	if table == nil {
@@ -384,6 +421,7 @@ func (m *V28Map[K, V]) Range(yield func(K, V) bool) {
 	}
 }
 
+// All returns an iterator over the key-value pairs visited by [V28Map.Range].
 func (m *V28Map[K, V]) All() func(yield func(K, V) bool) {
 	return m.Range
 }
@@ -455,6 +493,7 @@ func (m *V28Map[K, V]) stats() v28MapStats {
 	return stats
 }
 
+// Size returns the approximate number of entries in the map.
 func (m *V28Map[K, V]) Size() int {
 	table := m.table.Load()
 	if table == nil {
@@ -463,6 +502,7 @@ func (m *V28Map[K, V]) Size() int {
 	return probeSize(&table.size)
 }
 
+// Clear removes all entries from the map.
 func (m *V28Map[K, V]) Clear() {
 	if m.table.Load() == nil {
 		return

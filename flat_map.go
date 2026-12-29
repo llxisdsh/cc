@@ -12,6 +12,7 @@ package cc
 //   - [V6Map]'s version-wrap and callback panic restrictions also apply here.
 type FlatMap[K comparable, V any] = V6Map[K, V]
 
+// NewFlatMap creates an empty [FlatMap] with the given options.
 func NewFlatMap[K comparable, V any](options ...func(*MapConfig)) *FlatMap[K, V] {
 	return NewV6Map[K, V](options...)
 }

@@ -107,11 +107,8 @@ func (b *bucket) trimSpare(meta uint64) uint64 {
 	return meta
 }
 
-// NewMap creates a new Map instance. Direct initialization is also
-// supported.
-//
-// Parameters:
-//   - options: configuration options (WithCapacity, WithKeyHasher, etc.)
+// NewMap creates an empty [Map] with the given options.
+// The zero value of Map is ready to use with the default settings.
 func NewMap[K comparable, V any](
 	options ...func(*MapConfig),
 ) *Map[K, V] {
@@ -197,7 +194,8 @@ func newMapTable(tableLen, cpus uintptr) *mapTable {
 	}
 }
 
-// Load retrieves a value for the given key, compatible with `sync.Map`.
+// Load returns the value for key and true if present.
+// Otherwise, it returns the zero value of V and false.
 //
 //go:nosplit
 func (m *Map[K, V]) Load(key K) (value V, ok bool) {
@@ -243,7 +241,11 @@ func (m *Map[K, V]) Load(key K) (value V, ok bool) {
 	}
 }
 
-// Store inserts or updates a key-value pair, compatible with `sync.Map`.
+// Store sets the value for key.
+//
+// Note: Store and other writes preserve the original key on update.
+// If +0 matches a stored -0, Range still yields -0. Reinserting after
+// deletion uses the new key.
 func (m *Map[K, V]) Store(key K, value V) {
 	table := (*mapTable)(loadPtr(&m.table))
 	if table == nil {
@@ -433,22 +435,17 @@ slowPath:
 	table.size.Add(0, 1)
 }
 
-// LoadOrStore retrieves an existing value or stores a new one if the key
-// doesn't exist, compatible with `sync.Map`.
+// LoadOrStore returns the existing value for key, if any. Otherwise, it
+// stores and returns value. The loaded result reports whether key was present.
 func (m *Map[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 	return m.compute(&key, &value, nil, computeInit|computeSkipIfFound|computeUsesValue)
 }
 
-// LoadOrStoreFn returns the existing value for the key if
-// present. Otherwise, it tries to compute the value using the
-// provided function and, if successful, stores and returns
-// the computed value. The loaded result is true if the value was
-// loaded, or false if computed.
+// LoadOrStoreFn is like [Map.LoadOrStore] but calls newValueFn
+// only if key is absent.
 //
-// This call locks a hash table bucket while the compute function
-// is executed. It means that modifications on other entries in
-// the bucket will be blocked until the newValueFn executes. Consider
-// this when the function includes long-running operations.
+// Note: newValueFn runs under the root bucket lock. Keep it short and
+// return normally to release the lock.
 func (m *Map[K, V]) LoadOrStoreFn(
 	key K,
 	newValueFn func() V,
@@ -462,42 +459,31 @@ func (m *Map[K, V]) LoadOrStoreFn(
 	return m.computeEntry(&key, fn, computeInit|computeSkipIfFound)
 }
 
-// LoadAndUpdate retrieves the value associated with the given key and updates
-// it if the key exists.
-//
-// Parameters:
-//   - key: The key to look up in the map.
-//   - value: The new value to set if the key exists.
-//
-// Returns:
-//   - previous: The loaded value associated with the key (if it existed),
-//     otherwise a zero-value of V.
-//   - loaded: True if the key existed and the value was updated,
-//     false otherwise.
+// LoadAndUpdate replaces the value for key if present. It returns the
+// previous value and reports whether key was present.
 func (m *Map[K, V]) LoadAndUpdate(key K, value V) (previous V, loaded bool) {
 	return m.compute(&key, &value, nil, computeSkipIfNotFound|computeUsesValue)
 }
 
-// LoadAndDelete retrieves the value for a key and deletes it from the map.
-// compatible with `sync.Map`.
+// LoadAndDelete removes key and returns its previous value, if any.
+// The loaded result reports whether key was present.
 func (m *Map[K, V]) LoadAndDelete(key K) (previous V, loaded bool) {
 	return m.compute(&key, nil, nil, computeSkipIfNotFound|computeUsesValue)
 }
 
-// Swap stores a key-value pair and returns the previous value if any.
-// compatible with `sync.Map`.
+// Swap stores value for key and returns the previous value, if any.
+// The loaded result reports whether key was present.
 func (m *Map[K, V]) Swap(key K, value V) (previous V, loaded bool) {
 	return m.compute(&key, &value, nil, computeInit|computeUsesValue)
 }
 
-// Delete removes a key-value pair.
-// compatible with `sync.Map`.
+// Delete removes key from the map if present.
 func (m *Map[K, V]) Delete(key K) {
 	m.compute(&key, nil, nil, computeSkipIfNotFound|computeUsesValue)
 }
 
-// CompareAndSwap atomically replaces an existing value with a new value.
-// If the existing value matches the expected value, compatible with `sync.Map`.
+// CompareAndSwap atomically replaces the value for key with new if the
+// current value matches old. It reports whether the swap succeeded.
 func (m *Map[K, V]) CompareAndSwap(key K, old V, new V) (swapped bool) {
 	table := (*mapTable)(loadPtr(&m.table))
 	if table == nil {
@@ -526,8 +512,8 @@ func (m *Map[K, V]) CompareAndSwap(key K, old V, new V) (swapped bool) {
 	return swapped
 }
 
-// CompareAndDelete atomically deletes an existing entry.
-// If its value matches the expected value, compatible with `sync.Map`.
+// CompareAndDelete atomically removes key if its value matches old.
+// It reports whether the deletion succeeded.
 func (m *Map[K, V]) CompareAndDelete(key K, old V) (deleted bool) {
 	table := (*mapTable)(loadPtr(&m.table))
 	if table == nil {
@@ -556,33 +542,20 @@ func (m *Map[K, V]) CompareAndDelete(key K, old V) (deleted bool) {
 	return deleted
 }
 
-// Compute performs a compute-style, atomic update for the given key.
+// Compute calls fn even if key is absent and applies the change atomically.
+// Use [MapEntry.Update] or [MapEntry.Delete] to change the entry. Calling
+// neither leaves it unchanged.
 //
-// Concurrency model:
-//   - Acquires the root-bucket lock to serialize write/resize cooperation.
-//   - If a resize is observed, cooperates to finish copying and restarts on
-//     the latest table.
-//
-// Callback signature:
-//
-//		fn(e *MapEntry[K, V])
-//
-//	  - Use e.Loaded() and e.Value() to inspect the current state
-//	  - Use e.Update(newV) to upsert; Use e.Delete() to remove
-//
-// Parameters:
-//
-//   - key: The key to process
-//   - fn: Callback function (called regardless of value existence)
-//
-// Returns:
-//   - actual: The value as returned by the callback.
-//   - loaded: True if the key existed before the callback, false otherwise.
+// Compute returns the resulting value, or the zero value of V if the key
+// is absent afterward. The loaded result reports whether key was present
+// before fn ran.
 //
 // Notes:
-//   - Unlocking is not deferred for performance. fn must return normally;
-//     recover inside fn if needed, not around Compute. Recovery does not roll back
-//     entry changes. An escaping panic leaves the bucket locked.
+//   - fn runs under the root bucket lock. Keep it short and avoid writes
+//     to the same map from fn.
+//   - fn must return normally. Recover inside fn if needed. A panic that
+//     escapes fn leaves the bucket locked; recovery outside Compute does not
+//     release the lock or roll back changes.
 func (m *Map[K, V]) Compute(
 	key K,
 	fn func(e *MapEntry[K, V]),
@@ -882,12 +855,10 @@ findLoop:
 	}
 }
 
-// Range compatible with `sync.Map`.
-// Notes:
-//   - The iteration directly traverses bucket data. The data is not guaranteed
-//     to be real-time but provides eventual consistency.
-//     In extreme cases, the same value may be traversed twice
-//     (if it gets deleted and re-added later during iteration).
+// Range calls yield for each key-value pair until yield returns false.
+//
+// Note: Range does not take a snapshot. Concurrent changes may or may not
+// be visible. A key deleted and reinserted during iteration may appear twice.
 func (m *Map[K, V]) Range(yield func(key K, value V) bool) {
 	table := (*mapTable)(loadPtr(&m.table))
 	if table == nil {
@@ -921,7 +892,7 @@ func (m *Map[K, V]) Range(yield func(key K, value V) bool) {
 	}
 }
 
-// All compatible with `sync.Map`.
+// All returns an iterator over the key-value pairs visited by [Map.Range].
 //
 //go:nosplit
 func (m *Map[K, V]) All() func(yield func(K, V) bool) {
@@ -962,40 +933,28 @@ func (m *Map[K, V]) ToMap(limit ...int) map[K]V {
 	return a
 }
 
-// Entries returns an iterator function for use with range-over-func.
-// It provides the same functionality as ComputeRange but in iterator form.
+// Entries returns [Map.ComputeRange] as an iterator.
+// The same callback restrictions apply to the loop body.
 //
 //go:nosplit
 func (m *Map[K, V]) Entries() func(yield func(e *MapEntry[K, V]) bool) {
 	return m.ComputeRange
 }
 
-// ComputeRange iterates all entries and applies a user callback.
+// ComputeRange calls yield for each entry. Use [MapEntry.Update] or
+// [MapEntry.Delete] to change the current entry. Returning false stops the
+// scan after applying the change.
 //
-// Callback signature:
+// Concurrency and consistency:
+//   - The root bucket stays locked while yield runs and its change is applied.
+//   - After a resize or [Map.Rebuild], the scan resumes at the first
+//     unvisited root. Earlier callbacks are not replayed.
+//   - Concurrent changes may or may not be visible. A NaN key or a key
+//     containing NaN may be skipped if a concurrent resize moves it.
+//   - If [WithAutoShrink] is enabled, deletions from the current table may
+//     trigger one shrink after the scan. [MapRebuild.ComputeRange] skips it.
 //
-//		yield(e *MapEntry[K, V]) bool
-//
-//	  - e.Update(newV): update the entry to newV
-//	  - e.Delete(): delete the entry
-//	  - default (no op): keep the entry unchanged
-//	  - return true to continue; return false to stop iteration
-//
-// Concurrency & consistency:
-//   - Allows concurrent writers during iteration.
-//   - Holds the current root-bucket lock during each callback and its update.
-//   - After a resize or [Map.Rebuild], continues from the first unvisited
-//     root. A table change does not repeat callbacks for earlier roots.
-//   - Provides weakly consistent iteration: entries may be updated, added,
-//     or removed concurrently, and may or may not be observed. A NaN key or
-//     a key containing NaN moved by a concurrent resize may be skipped.
-//   - With [WithAutoShrink], deletions on the current table may trigger one
-//     shrink after the scan. [MapRebuild.ComputeRange] skips this step.
-//
-// Parameters:
-//   - yield: user function applied to each key-value pair.
-//
-// Keep yield short. It must return normally to release the root lock.
+// Note: Keep yield short. It must return normally to release the root bucket lock.
 func (m *Map[K, V]) ComputeRange(yield func(e *MapEntry[K, V]) bool) {
 	m.computeRange(yield, false)
 }
@@ -1198,7 +1157,7 @@ func (m *Map[K, V]) shrinkAfterRange(table *mapTable) {
 	}
 }
 
-// Clear compatible with `sync.Map`
+// Clear removes all entries from the map.
 func (m *Map[K, V]) Clear() {
 	table := (*mapTable)(loadPtr(&m.table))
 	if table == nil {
@@ -1297,16 +1256,13 @@ func (m *Map[K, V]) doResize(
 	}
 }
 
-// CloneTo copies all key-value pairs from this map to the destination map.
-// The destination map is cleared before copying.
-//
-// Parameters:
-//   - clone: The destination map to copy into. Must not be nil.
+// CloneTo clears clone, then copies the map's configuration and entries
+// into it. If the source is uninitialized, CloneTo only clears clone.
 //
 // Notes:
-//   - This operation is not atomic with respect to concurrent modifications.
-//   - The destination map will have the same configuration as the source.
-//   - The destination map is cleared before copying to ensure a clean state.
+//   - clone must be non-nil and distinct from the source. Do not access
+//     clone concurrently with the copy.
+//   - The copy is not an atomic snapshot of the source.
 func (m *Map[K, V]) CloneTo(clone *Map[K, V]) {
 	clone.Clear()
 	table := (*mapTable)(loadPtr(&m.table))
@@ -1328,21 +1284,15 @@ func (m *Map[K, V]) CloneTo(clone *Map[K, V]) {
 	}
 }
 
-// Rebuild performs a map rebuild operation with the given function.
-// New public writers wait while the rebuild is active; concurrent readers are
-// allowed and can observe intermediate updates. Writers that already passed
-// the rebuild check under a bucket lock may finish concurrently.
-//
-// Parameters:
-//   - fn: The function to execute during rebuild.
-//     It receives a MapRebuild instance.
+// Rebuild runs fn while new writers wait. Readers can observe intermediate
+// changes. Writers that already passed the rebuild check under a bucket lock
+// may finish concurrently.
 //
 // Notes:
-//   - You must use the `m *MapRebuild[K, V]` parameter passed to `fn` for
-//     processing. Do not call methods on the Map instance directly, as this
-//     may cause deadlocks.
-//   - fn must return normally. An escaping panic leaves the rebuild active;
-//     recovery outside Rebuild does not release it or roll back changes.
+//   - Use the [MapRebuild] passed to fn. Calling methods on the original map
+//     from fn can deadlock.
+//   - fn must return normally. A panic that escapes fn leaves the rebuild
+//     active. Recovery outside Rebuild does not release it or undo changes.
 func (m *Map[K, V]) Rebuild(fn func(m *MapRebuild[K, V])) {
 	m.rebuild(mapRebuildBlockWritersHint, fn)
 }
