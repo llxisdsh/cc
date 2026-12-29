@@ -825,6 +825,32 @@ func TestV6MapToMap(t *testing.T) {
 	}
 }
 
+func TestV6MapUpdatesKeepStoredKey(t *testing.T) {
+	var m V6Map[float64, *int]
+	var values [5]int
+	m.Store(math.Copysign(0, -1), &values[0])
+	m.Store(0, &values[1])
+	if old, ok := m.LoadAndUpdate(0, &values[2]); !ok || old != &values[1] {
+		t.Fatalf("LoadAndUpdate = (%p, %t), want (%p, true)", old, ok, &values[1])
+	}
+	m.Compute(0, func(e *MapEntry[float64, *int]) {
+		if !math.Signbit(e.Key()) || e.Value() != &values[2] {
+			t.Error("Compute lost the stored key or value")
+		}
+		e.Update(&values[3])
+	})
+	m.ComputeRange(func(e *MapEntry[float64, *int]) bool {
+		if !math.Signbit(e.Key()) || e.Value() != &values[3] {
+			t.Error("ComputeRange lost the stored key or value")
+		}
+		e.Update(&values[4])
+		return true
+	})
+	if v, ok := m.Load(0); !ok || v != &values[4] {
+		t.Fatalf("Load = (%p, %t), want (%p, true)", v, ok, &values[4])
+	}
+}
+
 func TestV6MapComputeRangeReinsertedKey(t *testing.T) {
 	// Full buckets reuse a matching tombstone before probing further.
 	for _, useCompute := range []bool{false, true} {

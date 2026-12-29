@@ -227,7 +227,7 @@ func (m *V28Map[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 }
 
 func (m *V28Map[K, V]) LoadAndUpdate(key K, value V) (previous V, loaded bool) {
-	return m.update(noEscape(&key), &value, false)
+	return m.update(noEscape(&key), &value)
 }
 
 func (m *V28Map[K, V]) LoadAndDelete(key K) (previous V, loaded bool) {
@@ -501,7 +501,7 @@ func (m *V28Map[K, V]) store(key *K, val *V, onlyIfAbsent bool) (actual V, loade
 	}
 }
 
-func (m *V28Map[K, V]) update(key *K, val *V, onlyIfAbsent bool) (previous V, loaded bool) {
+func (m *V28Map[K, V]) update(key *K, val *V) (previous V, loaded bool) {
 	table := m.table.Load()
 	if table == nil {
 		return *new(V), false
@@ -520,7 +520,7 @@ func (m *V28Map[K, V]) update(key *K, val *V, onlyIfAbsent bool) (previous V, lo
 			}
 			continue
 		}
-		status, previous, loaded := m.updateIn(table, key, val, hash, onlyIfAbsent)
+		status, previous, loaded := m.updateIn(table, key, val, hash)
 		switch status {
 		case v28OK:
 			return previous, loaded
@@ -644,7 +644,6 @@ func (m *V28Map[K, V]) updateIn(
 	key *K,
 	val *V,
 	hash uintptr,
-	onlyIfAbsent bool,
 ) (v28Status, V, bool) {
 	tag, start := v28HashParts(hash, m.intKey, table.mask)
 	for probe := uintptr(0); probe < table.probeLimit; probe++ {
@@ -668,9 +667,6 @@ func (m *V28Map[K, V]) updateIn(
 				goto retryBucket
 			}
 			if k == *key {
-				if onlyIfAbsent {
-					return v28OK, previous, true
-				}
 				if v28EnableDedupVal && m.canDedup && m.valEqual(noescape(unsafe.Pointer(&previous)), noescape(unsafe.Pointer(val))) {
 					return v28OK, previous, true
 				}

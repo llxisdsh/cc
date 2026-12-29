@@ -335,7 +335,7 @@ func (m *V6Map[K, V]) Swap(key K, value V) (previous V, loaded bool) {
 // LoadAndUpdate replaces the value for an existing key and returns the previous
 // value. It leaves the map unchanged when key is absent.
 func (m *V6Map[K, V]) LoadAndUpdate(key K, value V) (previous V, loaded bool) {
-	return m.update(&key, &value, false)
+	return m.update(&key, &value)
 }
 
 // LoadAndDelete deletes the value for key and returns the previous value, if
@@ -657,7 +657,7 @@ func (m *V6Map[K, V]) computeRangeFrom(
 			shouldContinue := yield(noEscape(&it))
 			switch it.op {
 			case updateOp:
-				slot.WriteUnfenced(v6Entry[K, V]{key: e.key, val: it.entry.val})
+				slot.Ptr().val = it.entry.val
 				modified = true
 			case deleteOp:
 				if v6EnableSameKeyTombstoneReuse {
@@ -962,7 +962,7 @@ func (m *V6Map[K, V]) store(key *K, val *V, onlyIfAbsent bool) (actual V, loaded
 	}
 }
 
-func (m *V6Map[K, V]) update(key *K, val *V, onlyIfAbsent bool) (previous V, loaded bool) {
+func (m *V6Map[K, V]) update(key *K, val *V) (previous V, loaded bool) {
 	table := m.table.Load()
 	if table == nil {
 		return *new(V), false
@@ -989,7 +989,7 @@ func (m *V6Map[K, V]) update(key *K, val *V, onlyIfAbsent bool) (previous V, loa
 			}
 			continue
 		}
-		status, previous, loaded := m.updateIn(table, key, val, hash, onlyIfAbsent)
+		status, previous, loaded := m.updateIn(table, key, val, hash)
 		switch status {
 		case v6OK:
 			return previous, loaded
@@ -1043,7 +1043,7 @@ func (m *V6Map[K, V]) storeIn(
 					}
 					return status, *new(V), false, false
 				}
-				slot.WriteUnfenced(v6Entry[K, V]{key: e.key, val: *val})
+				slot.Ptr().val = *val
 				v6EndWriteModified(b, ctrl)
 				// The CAS in v6BeginWriteWithCtrl matched the same ctrl snapshot
 				// used for the entry read, subject to the version window above.
@@ -1112,7 +1112,6 @@ func (m *V6Map[K, V]) updateIn(
 	key *K,
 	val *V,
 	hash uintptr,
-	onlyIfAbsent bool,
 ) (v6Status, V, bool) {
 	tag, start := v6HashParts(hash, m.intKey, table.mask)
 	for probe := uintptr(0); probe < table.probeLimit; probe++ {
@@ -1135,9 +1134,6 @@ func (m *V6Map[K, V]) updateIn(
 				goto retryBucket
 			}
 			if e.key == *key {
-				if onlyIfAbsent {
-					return v6OK, e.val, true
-				}
 				if v6EnableDedupVal && m.canDedup &&
 					m.valEqual(noescape(unsafe.Pointer(&e.val)), noescape(unsafe.Pointer(val))) {
 					return v6OK, e.val, true
@@ -1149,7 +1145,7 @@ func (m *V6Map[K, V]) updateIn(
 					}
 					return status, *new(V), false
 				}
-				slot.WriteUnfenced(v6Entry[K, V]{key: e.key, val: *val})
+				slot.Ptr().val = *val
 				v6EndWriteModified(b, ctrl)
 				return v6OK, e.val, true
 			}
@@ -1320,7 +1316,7 @@ func (m *V6Map[K, V]) computeIn(
 				ret := it.entry.val
 				switch it.op {
 				case updateOp:
-					slot.WriteUnfenced(v6Entry[K, V]{key: e.key, val: it.entry.val})
+					slot.Ptr().val = it.entry.val
 					v6EndWriteModified(b, ctrl)
 					return v6OK, ret, true, false
 				case deleteOp:

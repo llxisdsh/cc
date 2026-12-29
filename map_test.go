@@ -3362,6 +3362,69 @@ func TestMapComputeRangeResizeSkipsMovedNaNKeys(t *testing.T) {
 	}
 }
 
+func TestMapsStoredKeyRepresentation(t *testing.T) {
+	type zeroMap interface {
+		Store(float64, int)
+		LoadOrStore(float64, int) (int, bool)
+		Delete(float64)
+		All() func(func(float64, int) bool)
+	}
+	for _, tc := range []struct {
+		name string
+		m    zeroMap
+	}{
+		{"Map", NewMap[float64, int]()},
+		{"FunnelMap", NewFunnelMap[float64, int]()},
+		{"SkipMap", NewSkipMap[float64, int]()},
+		{"V6Map", NewV6Map[float64, int]()},
+		{"V28Map", NewV28Map[float64, int]()},
+		{"OFHTMap", NewOFHTMap[float64, int]()},
+		{"DWHTMap", NewDWHTMap[float64, int]()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(wantKey float64, wantVal int) {
+				t.Helper()
+				count := 0
+				for k, v := range tc.m.All() {
+					count++
+					if math.Float64bits(k) != math.Float64bits(wantKey) || v != wantVal {
+						t.Fatalf("got (%g, %d), want (%g, %d)", k, v, wantKey, wantVal)
+					}
+				}
+				if count != 1 {
+					t.Fatalf("got %d entries, want 1", count)
+				}
+			}
+			negZero := math.Copysign(0, -1)
+			tc.m.Store(negZero, 1)
+			if v, loaded := tc.m.LoadOrStore(0, 2); !loaded || v != 1 {
+				t.Fatalf("LoadOrStore = (%d, %t), want (1, true)", v, loaded)
+			}
+			check(negZero, 1)
+			tc.m.Store(0, 2)
+			check(negZero, 2)
+			if m, ok := tc.m.(interface {
+				LoadAndUpdate(float64, int) (int, bool)
+				CompareAndSwap(float64, int, int) bool
+			}); ok {
+				m.LoadAndUpdate(0, 3)
+				check(negZero, 3)
+				m.CompareAndSwap(0, 3, 4)
+				check(negZero, 4)
+			}
+			if m, ok := tc.m.(interface {
+				Swap(float64, int) (int, bool)
+			}); ok {
+				m.Swap(0, 5)
+				check(negZero, 5)
+			}
+			tc.m.Delete(0)
+			tc.m.Store(0, 6)
+			check(0, 6)
+		})
+	}
+}
+
 func TestMapComputePreservesStoredKeyRepresentation(t *testing.T) {
 	m := NewMap[float64, int]()
 	m.Store(math.Copysign(0, -1), 1)
