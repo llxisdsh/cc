@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"unsafe"
@@ -155,27 +156,25 @@ func TestV28MapBasicOperations(t *testing.T) {
 	}
 }
 
-type v28AutoWyhashRawKey struct {
-	A uint64
-	B uint64
-}
-
-func TestV28MapAutoWyhashSelection(t *testing.T) {
-	if v28AutoWyHash[string]() == nil {
-		t.Fatal("string key did not select auto wyhash")
+func TestV28MapStructKeyResize(t *testing.T) {
+	type key struct{ a, b uint64 }
+	m := NewV28Map[key, int]()
+	const n = 1024
+	for i := range n {
+		m.Store(key{uint64(i / 32), uint64(i % 32)}, i)
 	}
-	if v28AutoWyHash[v28AutoWyhashRawKey]() == nil {
-		t.Fatal("regular-memory key did not select auto wyhash")
-	}
-	if v28AutoWyHash[float64]() != nil {
-		t.Fatal("float64 key selected raw wyhash and would break +0/-0 hash semantics")
+	for i := range n {
+		k := key{uint64(i / 32), uint64(i % 32)}
+		if v, ok := m.Load(k); !ok || v != i {
+			t.Fatalf("Load(%v) = (%d, %v), want (%d, true)", k, v, ok, i)
+		}
 	}
 }
 
-func TestV28MapAutoWyhashStringSemantics(t *testing.T) {
+func TestV28MapStringKeySemantics(t *testing.T) {
 	var m V28Map[string, int]
-	stored := string([]byte("same-content"))
-	lookup := string([]byte("same-content"))
+	stored := "same-content"
+	lookup := strings.Clone(stored)
 
 	m.Store(stored, 7)
 	if v, ok := m.Load(lookup); !ok || v != 7 {
@@ -183,7 +182,7 @@ func TestV28MapAutoWyhashStringSemantics(t *testing.T) {
 	}
 }
 
-func TestV28MapAutoWyhashKeepsFloatSemantics(t *testing.T) {
+func TestV28MapFloatKeySemantics(t *testing.T) {
 	var m V28Map[float64, int]
 
 	m.Store(0.0, 9)

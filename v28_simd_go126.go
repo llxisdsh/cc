@@ -45,13 +45,21 @@ func v28FirstMatch(mask uint32) uintptr { return v28FirstLane(mask) }
 
 func v28NextMatch(mask uint32, _ uintptr) uint32 { return mask & (mask - 1) }
 
+// Go 1.26 and 1.27 don't emit VZEROUPPER automatically. Clear the
+// upper lanes after extracting the mask, before legacy SSE code runs.
+func v28ToBits(mask archsimd.Mask8x32) uint32 {
+	bitmap := mask.ToBits()
+	archsimd.ClearAVXUpperBits()
+	return bitmap
+}
+
 func v28Match(words v28TagWords, tag uint8) uint32 {
-	return words.Equal(archsimd.BroadcastUint8x32(tag)).ToBits() & v28LaneMask
+	return v28ToBits(words.Equal(archsimd.BroadcastUint8x32(tag))) & v28LaneMask
 }
 
 func v28MaskBits(mask uint32) uint32 { return mask }
 
 func v28FullBits(words v28TagWords) uint32 {
 	// Unsigned min(tag, 1) leaves only empty and deleted tags unchanged.
-	return ^words.Min(archsimd.BroadcastUint8x32(v28TagDeleted)).Equal(words).ToBits() & v28LaneMask
+	return ^v28ToBits(words.Min(archsimd.BroadcastUint8x32(v28TagDeleted)).Equal(words)) & v28LaneMask
 }
