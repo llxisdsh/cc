@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"runtime"
@@ -14,6 +15,22 @@ import (
 	"testing"
 	"time"
 )
+
+func TestOnceGroupNaNKeys(t *testing.T) {
+	type key struct{ f float64 }
+	var g OnceGroup[key, int]
+	k := key{math.NaN()}
+	fn := func() (int, error) { return 42, nil }
+	if v, err, shared := g.Do(k, fn); v != 42 || err != nil || shared {
+		t.Fatalf("Do = (%d, %v, %t)", v, err, shared)
+	}
+	if r := <-g.DoChan(k, fn); r.Val != 42 || r.Err != nil || r.Shared {
+		t.Fatalf("DoChan = %+v", r)
+	}
+	if n := g.m.Size(); n != 0 {
+		t.Fatalf("retained %d completed calls with NaN keys", n)
+	}
+}
 
 func TestOnceGroup_DoDuplicates(t *testing.T) {
 	var g OnceGroup[string, int]

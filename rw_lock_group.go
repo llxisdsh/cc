@@ -2,6 +2,7 @@ package cc
 
 // RWLockGroup allows shared Reader-Writer locking on arbitrary keys.
 // It matches the interface of LockGroup but supports RLock/RUnlock.
+// All four methods panic if the key is unequal to itself (e.g. NaN).
 //
 // Features:
 //   - RLock/RUnlock for shared read access.
@@ -35,6 +36,7 @@ type rwLockGroupEntry struct {
 
 // Lock acquires an exclusive write lock for the given key.
 func (g *RWLockGroup[K]) Lock(k K) {
+	checkLockKey(k)
 	v, _ := g.m.Compute(k, func(e *MapEntry[K, *rwLockGroupEntry]) {
 		val := e.Value()
 		if val == nil {
@@ -48,6 +50,7 @@ func (g *RWLockGroup[K]) Lock(k K) {
 
 // Unlock releases the write lock for the given key.
 func (g *RWLockGroup[K]) Unlock(k K) {
+	checkLockKey(k)
 	v, ok := g.m.Load(k)
 	if !ok {
 		return
@@ -68,6 +71,7 @@ func (g *RWLockGroup[K]) Unlock(k K) {
 
 // RLock acquires a shared read lock for the given key.
 func (g *RWLockGroup[K]) RLock(k K) {
+	checkLockKey(k)
 	v, _ := g.m.Compute(k, func(e *MapEntry[K, *rwLockGroupEntry]) {
 		val := e.Value()
 		if val == nil {
@@ -81,6 +85,7 @@ func (g *RWLockGroup[K]) RLock(k K) {
 
 // RUnlock releases the read lock for the given key.
 func (g *RWLockGroup[K]) RUnlock(k K) {
+	checkLockKey(k)
 	v, ok := g.m.Load(k)
 	if !ok {
 		return

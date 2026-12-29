@@ -31,6 +31,7 @@ type call[V any] struct {
 // it suppresses only concurrent duplicate calls. When an in-flight call
 // completes, whether it returns normally, panics, or calls runtime.Goexit,
 // the key is forgotten and later calls for the same key execute fn again.
+// Keys unequal to themselves (e.g. NaN) always run independently.
 type OnceGroup[K comparable, V any] struct {
 	m Map[K, *call[V]]
 }
@@ -90,6 +91,14 @@ func (g *OnceGroup[K, V]) DoChan(
 // ForgetUnshared tests that flag under the same lock. After removal,
 // the primary can deliver to the final waiter list without that lock.
 func (g *OnceGroup[K, V]) join(key K, ch chan<- OnceGroupResult[V]) (*call[V], bool) {
+	// No caller could join or remove a call registered under this key.
+	if key != key {
+		c := new(call[V])
+		if ch != nil {
+			c.chans = []chan<- OnceGroupResult[V]{ch}
+		}
+		return c, false
+	}
 	return g.m.Compute(key, func(e *MapEntry[K, *call[V]]) {
 		c := e.Value()
 		if e.Loaded() {
@@ -135,11 +144,13 @@ func (g *OnceGroup[K, V]) doCall(
 	defer func() {
 		// Unregister before waking waiters. Forget may have installed
 		// another call for this key while fn was running.
-		g.m.Compute(key, func(it *MapEntry[K, *call[V]]) {
-			if it.Loaded() && it.Value() == c {
-				it.Delete()
-			}
-		})
+		if key == key {
+			g.m.Compute(key, func(it *MapEntry[K, *call[V]]) {
+				if it.Loaded() && it.Value() == c {
+					it.Delete()
+				}
+			})
+		}
 		c.latch.Open()
 		if !c.returned {
 			if e, ok := c.err.(*panicError); ok {

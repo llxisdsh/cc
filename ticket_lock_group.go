@@ -2,6 +2,7 @@ package cc
 
 // TicketLockGroup allows locking on arbitrary keys (string, int, struct, etc.).
 // It dynamically manages a set of locks associated with values.
+// Lock and Unlock panic if the key is unequal to itself (e.g. NaN).
 //
 // Features:
 //   - Infinite Keys: No need to pre-allocate locks.
@@ -29,8 +30,16 @@ type lockGroupEntry struct {
 	ref int32
 }
 
+// Both lock groups must be able to find the same entry again at unlock.
+func checkLockKey[K comparable](key K) {
+	if key != key {
+		panic("cc: lock key must equal itself")
+	}
+}
+
 // Lock acquires the lock for the given key.
 func (g *TicketLockGroup[K]) Lock(k K) {
+	checkLockKey(k)
 	v, _ := g.m.Compute(k, func(e *MapEntry[K, *lockGroupEntry]) {
 		val := e.Value()
 		if val == nil {
@@ -44,6 +53,7 @@ func (g *TicketLockGroup[K]) Lock(k K) {
 
 // Unlock releases the lock for the given key.
 func (g *TicketLockGroup[K]) Unlock(k K) {
+	checkLockKey(k)
 	v, ok := g.m.Load(k)
 	if !ok {
 		return

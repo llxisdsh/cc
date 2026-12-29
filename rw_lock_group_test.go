@@ -1,6 +1,7 @@
 package cc
 
 import (
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -66,6 +67,28 @@ func TestRWLockGroup_RefCounting(t *testing.T) {
 	// 3. Ref=0 -> Deleted
 	if _, ok := g.m.Load(1); ok {
 		t.Fatal("Entry should be auto-deleted after RUnlock (ref=0)")
+	}
+}
+
+func TestLockGroupsRejectNaNKeys(t *testing.T) {
+	var rw RWLockGroup[float64]
+	var ticket TicketLockGroup[float64]
+	for name, op := range map[string]func(float64){
+		"RWLock": rw.Lock, "RWUnlock": rw.Unlock,
+		"RLock": rw.RLock, "RUnlock": rw.RUnlock,
+		"TicketLock": ticket.Lock, "TicketUnlock": ticket.Unlock,
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Error("expected panic for NaN key")
+				}
+			}()
+			op(math.NaN())
+		})
+	}
+	if rw.m.Size() != 0 || ticket.m.Size() != 0 {
+		t.Fatal("invalid keys left registered locks")
 	}
 }
 
