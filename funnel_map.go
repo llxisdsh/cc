@@ -1055,6 +1055,7 @@ func (m *FunnelMap[K, V]) computeRangeRemaining(
 	}
 
 	apply := func(keyPtr *K) bool {
+		// A key unequal to itself (e.g. NaN) cannot match a lookup in the new table.
 		if *keyPtr != *keyPtr {
 			return true
 		}

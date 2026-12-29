@@ -1157,6 +1157,7 @@ scan:
 				} else {
 					keyPtr = &(*entryNoHash[K, V])(ptr).key
 				}
+				// A key unequal to itself (e.g. NaN) cannot match a lookup in the new table.
 				if *keyPtr != *keyPtr {
 					continue
 				}

@@ -878,7 +878,7 @@ func TestFunnelMapComputeRangeResizeProcessesRemainingOnce(t *testing.T) {
 			}
 			return true
 		})
-		if seen[0] != 1 || seen[1] != 0 || seen[2] != 1 {
+		if len(seen) != 2 || seen[0] != 1 || seen[2] != 1 {
 			t.Fatalf("unexpected seen counts: %v", seen)
 		}
 		if v, ok := m.Load(0); !ok || v != 78 {

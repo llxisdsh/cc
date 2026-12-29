@@ -735,6 +735,7 @@ func (m *V6Map[K, V]) computeRangeRemaining(
 		for full := v6FullBits(ctrl); full != 0; full &= full - 1 {
 			lane := v6FirstMarkedLane(full)
 			key := old.entry(i, lane).ReadUnfenced().key
+			// A key unequal to itself (e.g. NaN) cannot match a lookup in the new table.
 			if key != key {
 				continue
 			}
