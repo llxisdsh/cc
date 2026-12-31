@@ -122,8 +122,10 @@ func Repeat(ctx context.Context, interval time.Duration, action func(context.Con
 }
 
 // Parallel executes n copies of the action concurrently.
-// It blocks until all actions complete or the context is canceled.
-// Returns the first error encountered, if any.
+// It returns when all actions complete, the context is canceled, or the first
+// action returns an error. Actions already running may continue until they
+// observe ctx.Done; action must honor the context if prompt cancellation is
+// required.
 //
 // If n <= 0, it defaults to GOMAXPROCS(0).
 //

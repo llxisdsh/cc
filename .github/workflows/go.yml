@@ -44,6 +44,13 @@ jobs:
           go build -v -tags cc_disable_padding ./...
           go build -v -race -tags cc_embedded_hash ./...
 
+      - name: Build js/wasm
+        env:
+          GOOS: js
+          GOARCH: wasm
+          CGO_ENABLED: '0'
+        run: go build ./...
+
       - name: Print runner info (Linux/macOS)
         if: runner.os != 'Windows'
         run: |

@@ -38,6 +38,8 @@ type Rally struct {
 //
 // If the current goroutine is the last to arrive, it wakes up all other
 // waiting goroutines and resets the barrier for the next generation.
+// All callers participating in one generation must pass the same parties
+// value. Change it only after the previous generation has returned.
 //
 // Returns the arrival index (0 to parties-1), where parties-1 indicates
 // the caller was the last to arrive (the one who tripped the barrier).

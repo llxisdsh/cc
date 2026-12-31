@@ -56,7 +56,7 @@ Atomic, low-overhead coordination tools built on runtime semaphores.
 | [**Phaser**](./phaser.go)                     | **Dynamic Barrier** | Dynamic party registration with split-phase `Arrive()`/`AwaitAdvance()`. | Java-style Phaser, Pipeline stages.     |
 | [**Epoch**](./epoch.go)                       | **Milestone**       | `WaitAtLeast(n)` blocks until counter reaches n. No thundering herd.     | Phase coordination, Version gates.      |
 | [**Barter**](./barter.go)                     | **Exchanger**       | Two goroutines swap values at a sync point.                              | Producer-Consumer handoff.              |
-| [**RWLock**](./rw_lock.go)                    | **Read-Write Lock** | Spin-based R/W lock, writer-preferred.                                   | Low-latency, writer-priority.           |
+| [**RWLock**](./rw_lock.go)                    | **Read-Write Lock** | Spin-based R/W lock; a writer gates subsequent readers.                   | Low-latency workloads where bounded spinning is acceptable. |
 | [**TicketLock**](./ticket_lock.go)            | **Ticket Queue**    | FIFO spin-lock with ticket algorithm.                                    | Fair mutex, Latency-sensitive paths.    |
 | [**BitLock**](./bit_lock.go)                  | **Bit Lock**        | Spins on a specific bit mask.                                            | Fine-grained, memory-constrained locks. |
 | [**SeqLock**](./seq_lock.go)                  | **Sequence Lock**   | Optimistic reads with version counting.                                  | Tear-free snapshots, Read-heavy.        |

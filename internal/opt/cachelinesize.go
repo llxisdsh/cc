@@ -1,4 +1,4 @@
-//go:build !cc_cachelinesize_32 && !cc_cachelinesize_64 && !cc_cachelinesize_128 && !cc_cachelinesize_256
+//go:build !wasm && !cc_cachelinesize_32 && !cc_cachelinesize_64 && !cc_cachelinesize_128 && !cc_cachelinesize_256
 
 package opt
 

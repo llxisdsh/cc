@@ -9,33 +9,48 @@ import (
 )
 
 func TestDWCAS(t *testing.T) {
-	raw := make([]unsafe.Pointer, 3)
-	base := unsafe.Pointer(&raw[0])
-	if uintptr(base)%16 != 0 {
-		base = unsafe.Pointer(&raw[1])
+	type testSlot struct {
+		ctrl  uint64
+		entry unsafe.Pointer
 	}
-
-	ptr := (*[2]uintptr)(base)
-	ptr[0] = 10
-	ptr[1] = 20
+	raw := make([]testSlot, 3)
+	var slot *testSlot
+	for i := range raw[:2] {
+		candidate := &raw[i]
+		if uintptr(unsafe.Pointer(candidate))%16 == 0 {
+			slot = candidate
+			break
+		}
+	}
+	if slot == nil {
+		t.Fatal("could not allocate a 16-byte-aligned DWCAS slot")
+	}
+	base := unsafe.Pointer(slot)
+	var oldValue, newValue, failedOldValue, failedNewValue uint64
+	slot.ctrl = 10
+	slot.entry = unsafe.Pointer(&oldValue)
 
 	// successful CAS
-	ok := DWCAS(base, uint64(10), unsafe.Pointer(uintptr(20)), uint64(30), unsafe.Pointer(uintptr(40))) //nolint:all
+	ok := DWCAS(base, uint64(10), unsafe.Pointer(&oldValue), uint64(30), unsafe.Pointer(&newValue))
 	if !ok {
 		t.Fatalf("expected CAS to succeed")
 	}
-	if ptr[0] != 30 || ptr[1] != 40 {
-		t.Fatalf("expected 30, 40, got %d, %d", ptr[0], ptr[1])
+	if slot.ctrl != 30 || slot.entry != unsafe.Pointer(&newValue) {
+		t.Fatalf("CAS published the wrong pair")
 	}
 
 	// failed CAS
-	ok = DWCAS(base, uint64(10), unsafe.Pointer(uintptr(20)), uint64(50), unsafe.Pointer(uintptr(60))) //nolint:all
+	ok = DWCAS(base, uint64(10), unsafe.Pointer(&failedOldValue), uint64(50), unsafe.Pointer(&failedNewValue))
 	if ok {
 		t.Fatalf("expected CAS to fail")
 	}
-	if ptr[0] != 30 || ptr[1] != 40 {
-		t.Fatalf("expected 30, 40, got %d, %d", ptr[0], ptr[1])
+	if slot.ctrl != 30 || slot.entry != unsafe.Pointer(&newValue) {
+		t.Fatalf("failed CAS changed the pair")
 	}
+	runtime.KeepAlive(&oldValue)
+	runtime.KeepAlive(&newValue)
+	runtime.KeepAlive(&failedOldValue)
+	runtime.KeepAlive(&failedNewValue)
 }
 
 func TestDWCASPublishesPayload(t *testing.T) {

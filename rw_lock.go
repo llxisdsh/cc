@@ -5,7 +5,8 @@ import (
 )
 
 // RWLock is a spin-based Reader-Writer lock backed by an uintptr.
-// It is writer-preferred to prevent reader starvation.
+// A writer claims the gate before waiting for active readers; once claimed,
+// new readers wait. It favors writers without maintaining a waiter queue.
 type RWLock uintptr
 
 const (
@@ -111,7 +112,8 @@ func (l *RWLock) TryRLock() bool {
 }
 
 // RWLock32 is a spin-based Reader-Writer lock backed by an uint32.
-// It is writer-preferred to prevent reader starvation.
+// A writer claims the gate before waiting for active readers; once claimed,
+// new readers wait. It favors writers without maintaining a waiter queue.
 type RWLock32 uint32
 
 // Lock acquires the write lock.
