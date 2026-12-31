@@ -39,6 +39,27 @@ func TestWorkerPool(t *testing.T) {
 	}
 }
 
+func TestNewWorkerPoolRejectsInvalidSizes(t *testing.T) {
+	tests := []struct {
+		name string
+		fn   func()
+		want string
+	}{
+		{"zero workers", func() { NewWorkerPool(0, 0) }, "cc: workers must be positive"},
+		{"negative workers", func() { NewWorkerPool(-1, 0) }, "cc: workers must be positive"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != tt.want {
+					t.Fatalf("panic = %v, want %s", r, tt.want)
+				}
+			}()
+			tt.fn()
+		})
+	}
+}
+
 func TestWorkerPool_Panic(t *testing.T) {
 	// Worker should survive or recover from panic
 	p := NewWorkerPool(1, 10)

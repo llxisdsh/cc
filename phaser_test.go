@@ -20,6 +20,27 @@ func TestPhaser_Boundary(t *testing.T) {
 	p.Register()
 }
 
+func TestPhaser_ArrivalRequiresRegisteredParty(t *testing.T) {
+	for _, name := range []string{"Arrive", "ArriveAndAwaitAdvance", "ArriveAndDeregister"} {
+		t.Run(name, func(t *testing.T) {
+			p := NewPhaser()
+			defer func() {
+				if r := recover(); r != "cc: Phaser has no registered parties" {
+					t.Fatalf("panic = %v, want cc: Phaser has no registered parties", r)
+				}
+			}()
+			switch name {
+			case "Arrive":
+				p.Arrive()
+			case "ArriveAndAwaitAdvance":
+				p.ArriveAndAwaitAdvance()
+			default:
+				p.ArriveAndDeregister()
+			}
+		})
+	}
+}
+
 func TestPhaser_Basic(t *testing.T) {
 	p := NewPhaser()
 	p.Register() // 1 party (Main)

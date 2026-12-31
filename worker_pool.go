@@ -26,6 +26,12 @@ type WorkerPool struct {
 // workers must be positive and fit in int32; queueSize must be non-negative
 // (zero is unbuffered).
 func NewWorkerPool(workers int, queueSize int) *WorkerPool {
+	if workers <= 0 {
+		panicWorkerPoolWorkersMustBePositive()
+	}
+	if int64(workers) > int64(1<<31-1) {
+		panicWorkerPoolWorkersOverflow()
+	}
 	return &WorkerPool{
 		jobs:      make(chan func(), queueSize),
 		maxWorker: int32(workers),
@@ -130,4 +136,14 @@ func (p *WorkerPool) Pending() int {
 // Running returns the number of currently active workers.
 func (p *WorkerPool) Running() int {
 	return int(p.workers.Load())
+}
+
+//go:noinline
+func panicWorkerPoolWorkersMustBePositive() {
+	panic("cc: workers must be positive")
+}
+
+//go:noinline
+func panicWorkerPoolWorkersOverflow() {
+	panic("cc: workers exceed max int32")
 }

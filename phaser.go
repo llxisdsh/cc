@@ -17,10 +17,11 @@ import (
 //   - Dynamic: Parties can be added/removed (Register/Deregister) at any time.
 //   - Split-Phase: Arrive() and AwaitAdvance() are separate, allowing "Arrive and Continue" patterns.
 //
-// Size: 24 bytes (state + TicketLock + Epoch).
+// Size: 48 bytes (state + TicketLock + Epoch).
 //
 // Limitations:
 // - Max parties: 65535. Panics on overflow.
+// - Arrival operations panic if no parties are registered.
 type Phaser struct {
 	_ noCopy
 
@@ -67,6 +68,10 @@ func (p *Phaser) Arrive() int {
 	phase := int(s >> 32)
 	parties := int((s >> 16) & 0xFFFF)
 	arrived := int(s & 0xFFFF)
+	if parties == 0 {
+		p.mu.Unlock()
+		panicPhaserNoParties()
+	}
 
 	arrived++
 
@@ -112,6 +117,10 @@ func (p *Phaser) ArriveAndAwaitAdvance() int {
 	phase := int(s >> 32)
 	parties := int((s >> 16) & 0xFFFF)
 	arrived := int(s & 0xFFFF)
+	if parties == 0 {
+		p.mu.Unlock()
+		panicPhaserNoParties()
+	}
 
 	arrived++
 
@@ -144,6 +153,10 @@ func (p *Phaser) ArriveAndDeregister() int {
 	phase := int(s >> 32)
 	parties := int((s >> 16) & 0xFFFF)
 	arrived := int(s & 0xFFFF)
+	if parties == 0 {
+		p.mu.Unlock()
+		panicPhaserNoParties()
+	}
 
 	// Deregister means one less party involved
 	parties--
@@ -174,4 +187,9 @@ func (p *Phaser) ArriveAndDeregister() int {
 //go:noinline
 func panicPhaserPartiesOverflow() {
 	panic("cc: Phaser parties overflow")
+}
+
+//go:noinline
+func panicPhaserNoParties() {
+	panic("cc: Phaser has no registered parties")
 }

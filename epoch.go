@@ -50,15 +50,20 @@ func (e *Epoch) Add(delta uint64) uint64 {
 		return e.Current()
 	}
 
-	// 1. Atomic increment (fast path for writers)
-	// We return the NEW value.
-	// Check/Predict overflow before adding
-	oldVal := e.state.Load()
-	if oldVal > ^uint64(0)-delta {
-		panicEpochCounterOverflow()
+	// 1. Atomically check for overflow and publish the new value.
+	// A separate Load followed by Add would allow concurrent callers to pass
+	// the check based on the same old value and then wrap the counter.
+	var newVal uint64
+	for {
+		oldVal := e.state.Load()
+		if oldVal > ^uint64(0)-delta {
+			panicEpochCounterOverflow()
+		}
+		newVal = oldVal + delta
+		if e.state.CompareAndSwap(oldVal, newVal) {
+			break
+		}
 	}
-
-	newVal := e.state.Add(delta)
 
 	// 2. Wake waiters (slow path)
 	// Only acquire lock if we need to wake someone.

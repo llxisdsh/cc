@@ -34,6 +34,17 @@ func TestEpoch_Boundary(t *testing.T) {
 	<-done
 }
 
+func TestEpoch_AddPanicsOnOverflow(t *testing.T) {
+	e := &Epoch{}
+	e.state.Store(^uint64(0))
+	defer func() {
+		if r := recover(); r != "cc: Epoch counter overflow" {
+			t.Fatalf("panic = %v, want cc: Epoch counter overflow", r)
+		}
+	}()
+	e.Add(1)
+}
+
 func TestEpoch_WaitAndAdd(t *testing.T) {
 	var e Epoch
 	done := make(chan struct{})
