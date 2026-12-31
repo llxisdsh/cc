@@ -225,6 +225,11 @@ type SeqLockSlot[T any] struct {
 
 // ReadUnfenced copies the value from the slot.
 // On weak memory models, acquire loads order payload reads before validation.
+// The weak-model path uses uintptr-sized atomic loads because T may have an
+// arbitrary layout. Those temporary integer values are not GC roots, so this
+// method must stay inside the surrounding sequence or lock protocol and the
+// snapshot must be validated before it is used. WriteUnfenced remains a typed
+// assignment to preserve Go's GC write barriers.
 // Must be called within a SeqLock read transaction or under a lock.
 func (slot *SeqLockSlot[T]) ReadUnfenced() (v T) {
 	// Keep this method stack-splittable. An interface call returning a large T

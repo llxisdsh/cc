@@ -71,8 +71,9 @@ func v28NextMatch(mask simd.Mask8s, lane uintptr) simd.Mask8s {
 	return mask.AndNot(ids.Equal(simd.BroadcastUint8s(uint8(lane + 1))))
 }
 
-// Go 1.28rc1 has no Mask8s.ToBits. Pack the high bits of eight 0x00/0xff
-// lanes at a time, keeping the lowest lane in the least significant bit.
+// v28MaskBits converts a Mask8s into V28's scalar lane bitmap. Go 1.28rc1 has
+// no Mask8s.ToBits, so compress each group of eight 0x00/0xff lanes into one
+// bit per lane, with lane 0 in bit 0.
 func v28MaskBits(mask simd.Mask8s) uint64 {
 	var words [v28MaxVectorBytes / 8]uint64
 	mask.ToInt8s().ToBits().ReshapeToUint64s().Store(words[:])

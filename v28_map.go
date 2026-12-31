@@ -342,8 +342,9 @@ func (m *V28Map[K, V]) CompareAndDelete(key K, old V) bool {
 // before fn ran.
 //
 // Notes:
-//   - fn runs inside the bucket's write window. Keep it short and do not
-//     call back into the same map from fn.
+//   - fn runs inside the bucket's write window. Readers and writers probing
+//     the same bucket retry while fn runs, so keep it short and do not call
+//     back into the same map from fn.
 //   - fn must return normally. Recover inside fn if needed. A panic that
 //     escapes fn leaves the bucket write-locked; recovery outside Compute
 //     does not release the lock or roll back changes.
@@ -1219,6 +1220,11 @@ func (m *V28Map[K, V]) helpResizeInto(old, next *v28Table[K, V]) *v28Table[K, V]
 						}
 						wordBase := lane &^ 3
 						shift := uint((lane & 3) * 8)
+						// The tag array is byte-addressed, but this reservation uses
+						// one native-endian uint32 CAS for four adjacent tag bytes.
+						// Byte 0 is in the low 8 bits on little-endian targets and in
+						// the high 8 bits on big-endian targets, so adjust the shift
+						// here. This conversion is local to the raw tag CAS.
 						if cpu.IsBigEndian {
 							shift = 24 - shift
 						}

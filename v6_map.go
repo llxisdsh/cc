@@ -420,8 +420,9 @@ func (m *V6Map[K, V]) CompareAndDelete(key K, old V) (deleted bool) {
 // before fn ran.
 //
 // Notes:
-//   - fn runs inside the bucket's write window. Keep it short and do not
-//     call back into the same map from fn.
+//   - fn runs inside the bucket's write window. Readers and writers probing
+//     the same bucket retry while fn runs, so keep it short and do not call
+//     back into the same map from fn.
 //   - fn must return normally. Recover inside fn if needed. A panic that
 //     escapes fn leaves the bucket write-locked; recovery outside Compute
 //     does not release the lock or roll back changes.
