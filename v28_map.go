@@ -77,6 +77,8 @@ const (
 // Each bucket is one SIMD vector: 12, 28 or 60 tags and a 32-bit control word.
 // Entries are kept in a separate flat array and addressed by bucket/lane,
 // so probing stays cache-dense while key/value storage remains contiguous.
+// Entry snapshots use SeqLockSlot so the version-checked read is tear-free on
+// weakly ordered architectures; writes remain plain typed assignments for GC.
 // Reads use a bucket version snapshot; writes publish through a short
 // per-bucket writing window, and resize freezes old buckets before copying them.
 //
@@ -99,7 +101,7 @@ type V28Map[K comparable, V any] struct {
 // base and mask in the first eight words, ahead of the copy counters.
 type v28Table[K comparable, V any] struct {
 	buckets       unsafe.Pointer // Aligned base of packed [tags | ctrl] records, not pointers.
-	entries       unsafeSlice[v28Entry[K, V]]
+	entries       unsafeSlice[SeqLockSlot[v28Entry[K, V]]]
 	mask          uintptr
 	probeLimit    uintptr
 	nextTable     atomic.Pointer[v28Table[K, V]]
@@ -200,7 +202,7 @@ func (m *V28Map[K, V]) Load(key K) (value V, ok bool) {
 		match := v28Match(words, tag)
 		for v28AnyMatch(match) {
 			lane := v28FirstMatch(match)
-			e := table.entries.At(bi*b.slots + lane)
+			e := table.entry(bi*b.slots + lane).ReadUnfenced()
 			k, v := e.key, e.val
 			ctrl2 := b.ctrl().Load()
 			if ctrl != ctrl2 {
@@ -404,7 +406,7 @@ func (m *V28Map[K, V]) Range(yield func(K, V) bool) {
 		cacheCount := 0
 		for full != 0 {
 			lane := v28FirstLane(full)
-			e := table.entries.At(i*b.slots + lane)
+			e := table.entry(i*b.slots + lane).ReadUnfenced()
 			cache[cacheCount] = rangeEntry[K, V]{key: e.key, val: e.val}
 			cacheCount++
 			full &= full - 1
@@ -473,7 +475,7 @@ func (m *V28Map[K, V]) stats() v28MapStats {
 		fullScan := full
 		for fullScan != 0 {
 			lane := v28FirstLane(fullScan)
-			e := table.entries.At(i*b.slots + lane)
+			e := table.entry(i*b.slots + lane).ReadUnfenced()
 			var hash uintptr
 			if m.intKey {
 				hash = intHash[K](noescape(unsafe.Pointer(&e.key)))
@@ -595,7 +597,8 @@ func (m *V28Map[K, V]) storeIn(
 		match := v28Match(words, tag)
 		for v28AnyMatch(match) {
 			lane := v28FirstMatch(match)
-			e := table.entries.At(bi*b.slots + lane)
+			slot := table.entry(bi*b.slots + lane)
+			e := slot.ReadUnfenced()
 			k, v := e.key, e.val
 			if ctrl != b.ctrl().Load() {
 				goto retryBucket
@@ -614,7 +617,7 @@ func (m *V28Map[K, V]) storeIn(
 					}
 					return status, *new(V), false, false
 				}
-				e.val = *val
+				slot.Ptr().val = *val
 				v28EndWriteModified(b, ctrl)
 				return v28OK, v, true, false
 			}
@@ -632,9 +635,9 @@ func (m *V28Map[K, V]) storeIn(
 				return status, *new(V), false, false
 			}
 			lane, reuseDeleted := v28InsertLane(words, empty)
-			e := table.entries.At(bi*b.slots + lane)
-			e.key = *key
-			e.val = *val
+			entry := table.entry(bi*b.slots + lane).Ptr()
+			entry.key = *key
+			entry.val = *val
 			v28StoreTag(b, lane, tag)
 			v28EndWriteModified(b, ctrl)
 			if reuseDeleted {
@@ -648,7 +651,8 @@ func (m *V28Map[K, V]) storeIn(
 			tombstones := v28Match(words, v28TagDeleted)
 			for v28AnyMatch(tombstones) {
 				lane := v28FirstMatch(tombstones)
-				e := table.entries.At(bi*b.slots + lane)
+				slot := table.entry(bi*b.slots + lane)
+				e := slot.ReadUnfenced()
 				k := e.key
 				if ctrl != b.ctrl().Load() {
 					goto retryBucket
@@ -662,8 +666,8 @@ func (m *V28Map[K, V]) storeIn(
 						return status, *new(V), false, false
 					}
 					// Reinsertion owns the new key representation, even for +/-0.
-					e.key = *key
-					e.val = *val
+					slot.Ptr().key = *key
+					slot.Ptr().val = *val
 					v28StoreTag(b, lane, tag)
 					v28EndWriteModified(b, ctrl)
 					table.size.Add(v28CntTombstones, ^uintptr(0))
@@ -701,7 +705,8 @@ func (m *V28Map[K, V]) updateIn(
 		match := v28Match(words, tag)
 		for v28AnyMatch(match) {
 			lane := v28FirstMatch(match)
-			e := table.entries.At(bi*b.slots + lane)
+			slot := table.entry(bi*b.slots + lane)
+			e := slot.ReadUnfenced()
 			k, previous := e.key, e.val
 			if ctrl != b.ctrl().Load() {
 				goto retryBucket
@@ -717,7 +722,7 @@ func (m *V28Map[K, V]) updateIn(
 					}
 					return status, *new(V), false
 				}
-				e.val = *val
+				slot.Ptr().val = *val
 				v28EndWriteModified(b, ctrl)
 				return v28OK, previous, true
 			}
@@ -789,7 +794,8 @@ func (m *V28Map[K, V]) deleteIn(
 		match := v28Match(words, tag)
 		for v28AnyMatch(match) {
 			lane := v28FirstMatch(match)
-			e := table.entries.At(bi*b.slots + lane)
+			slot := table.entry(bi*b.slots + lane)
+			e := slot.ReadUnfenced()
 			k, v := e.key, e.val
 			if ctrl != b.ctrl().Load() {
 				goto retryBucket
@@ -807,9 +813,9 @@ func (m *V28Map[K, V]) deleteIn(
 					prev = v
 				}
 				if !v28EnableSameKeyTombstoneReuse {
-					e.key = *new(K)
+					slot.Ptr().key = *new(K)
 				}
-				e.val = *new(V)
+				slot.Ptr().val = *new(V)
 				v28StoreTag(b, lane, v28TagDeleted)
 				v28EndWriteModified(b, ctrl)
 				local := table.size.Add(v28CntTombstones, 1)
@@ -856,7 +862,8 @@ func (m *V28Map[K, V]) compareAndSwapIn(
 		match := v28Match(words, tag)
 		for v28AnyMatch(match) {
 			lane := v28FirstMatch(match)
-			e := table.entries.At(bi*b.slots + lane)
+			slot := table.entry(bi*b.slots + lane)
+			e := slot.ReadUnfenced()
 			k, cur := e.key, e.val
 			if ctrl != b.ctrl().Load() {
 				goto retryBucket
@@ -872,7 +879,7 @@ func (m *V28Map[K, V]) compareAndSwapIn(
 					}
 					return status, false
 				}
-				e.val = *new
+				slot.Ptr().val = *new
 				v28EndWriteModified(b, ctrl)
 				return v28OK, true
 			}
@@ -913,7 +920,8 @@ func (m *V28Map[K, V]) compareAndDeleteIn(
 		match := v28Match(words, tag)
 		for v28AnyMatch(match) {
 			lane := v28FirstMatch(match)
-			e := table.entries.At(bi*b.slots + lane)
+			slot := table.entry(bi*b.slots + lane)
+			e := slot.ReadUnfenced()
 			k, cur := e.key, e.val
 			if ctrl != b.ctrl().Load() {
 				goto retryBucket
@@ -930,9 +938,9 @@ func (m *V28Map[K, V]) compareAndDeleteIn(
 					return status, false
 				}
 				if !v28EnableSameKeyTombstoneReuse {
-					e.key = *new(K)
+					slot.Ptr().key = *new(K)
 				}
-				e.val = *new(V)
+				slot.Ptr().val = *new(V)
 				v28StoreTag(b, lane, v28TagDeleted)
 				v28EndWriteModified(b, ctrl)
 				local := table.size.Add(v28CntTombstones, 1)
@@ -978,7 +986,8 @@ func (m *V28Map[K, V]) computeIn(
 		match := v28Match(words, tag)
 		for v28AnyMatch(match) {
 			lane := v28FirstMatch(match)
-			e := table.entries.At(bi*b.slots + lane)
+			slot := table.entry(bi*b.slots + lane)
+			e := slot.ReadUnfenced()
 			k, v := e.key, e.val
 			if ctrl != b.ctrl().Load() {
 				goto retryBucket
@@ -998,14 +1007,14 @@ func (m *V28Map[K, V]) computeIn(
 				fn(noEscape(&it))
 				switch it.op {
 				case updateOp:
-					e.val = it.entry.val
+					slot.Ptr().val = it.entry.val
 					v28EndWriteModified(b, ctrl)
 					return v28OK, it.entry.val, true, false
 				case deleteOp:
 					if !v28EnableSameKeyTombstoneReuse {
-						e.key = *new(K)
+						slot.Ptr().key = *new(K)
 					}
-					e.val = *new(V)
+					slot.Ptr().val = *new(V)
 					v28StoreTag(b, lane, v28TagDeleted)
 					v28EndWriteModified(b, ctrl)
 					local := table.size.Add(v28CntTombstones, 1)
@@ -1040,9 +1049,9 @@ func (m *V28Map[K, V]) computeIn(
 				v28EndWriteUnchanged(b, ctrl)
 				return v28OK, *new(V), false, false
 			}
-			e := table.entries.At(bi*b.slots + lane)
-			e.key = *key
-			e.val = it.entry.val
+			entry := table.entry(bi*b.slots + lane).Ptr()
+			entry.key = *key
+			entry.val = it.entry.val
 			v28StoreTag(b, lane, tag)
 			v28EndWriteModified(b, ctrl)
 			if reuseDeleted {
@@ -1056,7 +1065,8 @@ func (m *V28Map[K, V]) computeIn(
 			tombstones := v28Match(words, v28TagDeleted)
 			for v28AnyMatch(tombstones) {
 				lane := v28FirstMatch(tombstones)
-				e := table.entries.At(bi*b.slots + lane)
+				slot := table.entry(bi*b.slots + lane)
+				e := slot.ReadUnfenced()
 				k := e.key
 				if ctrl != b.ctrl().Load() {
 					goto retryBucket
@@ -1077,8 +1087,8 @@ func (m *V28Map[K, V]) computeIn(
 						v28EndWriteUnchanged(b, ctrl)
 						return v28OK, *new(V), false, false
 					}
-					e.key = *key
-					e.val = it.entry.val
+					slot.Ptr().key = *key
+					slot.Ptr().val = it.entry.val
 					v28StoreTag(b, lane, tag)
 					v28EndWriteModified(b, ctrl)
 					table.size.Add(v28CntTombstones, ^uintptr(0))
@@ -1183,7 +1193,7 @@ func (m *V28Map[K, V]) helpResizeInto(old, next *v28Table[K, V]) *v28Table[K, V]
 			full := v28FullBits(words)
 			for full != 0 {
 				lane := v28FirstLane(full)
-				e := old.entries.At(i*b.slots + lane)
+				e := old.entry(i*b.slots + lane).ReadUnfenced()
 				var hash uintptr
 				if m.intKey {
 					hash = intHash[K](noescape(unsafe.Pointer(&e.key)))
@@ -1221,7 +1231,7 @@ func (m *V28Map[K, V]) helpResizeInto(old, next *v28Table[K, V]) *v28Table[K, V]
 						if !atomic.CompareAndSwapUint32(wordp, word, word|uint32(tag)<<shift) {
 							continue
 						}
-						dst := next.entries.At(bi*b.slots + lane)
+						dst := next.entry(bi*b.slots + lane).Ptr()
 						dst.key = e.key
 						dst.val = e.val
 						break appendToDest
@@ -1284,7 +1294,7 @@ func newV28Table[K comparable, V any](bucketLen uintptr) *v28Table[K, V] {
 	cpus := maxProcs()
 	chunks, chunkSz := probeResizeChunks(bucketLen, cpus, v28MinBuckets)
 	buckets, bucketBacking := makeV28Buckets(bucketLen)
-	entries := makeUnsafeSlice[v28Entry[K, V]](slotLen)
+	entries := makeUnsafeSlice[SeqLockSlot[v28Entry[K, V]]](slotLen)
 	activeSizeSlots := cpus
 	table := &v28Table[K, V]{
 		buckets:       buckets,
@@ -1353,6 +1363,11 @@ func (table *v28Table[K, V]) bucket(i uintptr, width int) v28BucketRef {
 		ptr:   unsafe.Add(table.buckets, i*uintptr(width)),
 		slots: uintptr(width - v28CtrlBytes),
 	}
+}
+
+//go:nosplit
+func (table *v28Table[K, V]) entry(i uintptr) *SeqLockSlot[v28Entry[K, V]] {
+	return table.entries.At(i)
 }
 
 //go:nosplit

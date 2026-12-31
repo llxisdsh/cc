@@ -9,7 +9,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -687,6 +689,70 @@ func TestV28MapConcurrentResize(t *testing.T) {
 		v, ok := m.Load(i)
 		if !ok || v != i+1 {
 			t.Fatalf("Load(%d) = (%d, %v), want (%d, true)", i, v, ok, i+1)
+		}
+	}
+}
+
+// Wide values exercise the entry snapshot path and catch torn reads on weakly
+// ordered architectures.
+type v28WideValue struct {
+	a uint64
+	_ [15]uint64
+	b uint64
+	_ [15]uint64
+	c uint64
+	_ [15]uint64
+	d uint64
+}
+
+const v28WideValueMask = uint64(0x55aa55aa55aa55aa)
+
+func newV28WideValue(n uint64) v28WideValue {
+	c := n ^ v28WideValueMask
+	return v28WideValue{a: n, b: ^n, c: c, d: ^c}
+}
+
+func validV28WideValue(v v28WideValue) bool {
+	return v.b == ^v.a && v.c == v.a^v28WideValueMask && v.d == ^v.c
+}
+
+func TestV28MapWideValueSnapshot(t *testing.T) {
+	var m V28Map[int, v28WideValue]
+	m.Store(1, newV28WideValue(1))
+
+	stop := make(chan struct{})
+	var writers sync.WaitGroup
+	var sequence atomic.Uint64
+	for range 2 {
+		writers.Add(1)
+		go func() {
+			defer writers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				m.Store(1, newV28WideValue(sequence.Add(1)))
+			}
+		}()
+	}
+	defer func() {
+		close(stop)
+		writers.Wait()
+	}()
+
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-timer.C:
+			return
+		default:
+			value, ok := m.Load(1)
+			if ok && !validV28WideValue(value) {
+				t.Fatalf("Load returned a torn wide value: %+v", value)
+			}
 		}
 	}
 }
