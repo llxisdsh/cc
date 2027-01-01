@@ -1450,9 +1450,15 @@ func (m *Map[K, V]) copyBucket(
 	oldLen, baseLen uintptr,
 	newTable *mapTable,
 ) {
-	// Copiers write destination buckets without locking them. Keep the low
-	// bits from i because Go can hash the same NaN differently on each call.
-	// Only the routing bits added by a grow may come from the new hash.
+	// Copiers intentionally do not lock destination buckets. Each copier owns
+	// a disjoint range of base destination buckets; routing an entry to an
+	// arbitrary bucket would let two copiers update the same bucket concurrently.
+	// This matters for NaN keys: Go may return a different hash for the same NaN
+	// on each call, so using the full recomputed hash would break that ownership.
+	// Keep the source bucket's base index and stored h2. On grow, only the
+	// routing bits added by the new table may come from the new hash; on shrink,
+	// no hash is needed. Do not restore full-hash routing without destination
+	// locking or a stable cached hash, or this race will return.
 	growMask := newTable.mask &^ (baseLen - 1)
 	var copied uintptr
 	for i := start; i < end; i++ {
