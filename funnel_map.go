@@ -342,7 +342,9 @@ slowPath:
 	table.overflow.Store(key, value)
 	root.UnlockWithMeta(meta | opNextMask)
 
-	// Check if the table needs to grow
+	// The P-local counter covers inline entries; overflow has its own count.
+	// Use the current P as a cheap gate before summing both counts. Missing this
+	// sample only delays growth because overflow remains searchable.
 	if int(table.size.Get(0)) >= table.stripeCap {
 		if loadPtr(&m.rs) == nil {
 			totalSize := int(table.size.Value(0)) + table.overflow.Size()
@@ -712,7 +714,9 @@ slowPath:
 		table.overflow.Store(*key, it.entry.val)
 		root.UnlockWithMeta(meta | opNextMask)
 
-		// Check if the table needs to grow
+		// The P-local counter covers inline entries; overflow has its own count.
+		// Use the current P as a cheap gate before summing both counts. Missing
+		// this sample only delays growth because overflow remains searchable.
 		if int(table.size.Get(0)) >= table.stripeCap {
 			if loadPtr(&m.rs) == nil {
 				totalSize := int(table.size.Value(0)) + table.overflow.Size()

@@ -407,7 +407,8 @@ slowPath:
 			root.Unlock()
 		}
 
-		// Check if the table needs to grow
+		// Use this P's increment as a cheap growth sample. A missed sample only
+		// postpones resizing because the bucket chain remains valid.
 		localSize := int(table.size.Add(0, 1))
 		if localSize >= table.stripeCap {
 			if loadPtr(&m.rs) == nil {
@@ -794,7 +795,8 @@ findLoop:
 			}
 
 			localSize := int(table.size.Add(0, 1))
-			// Check if the table needs to grow
+			// Use this P's increment as a cheap growth sample. A missed sample only
+			// postpones resizing because the bucket chain remains valid.
 			if localSize >= table.stripeCap {
 				if loadPtr(&m.rs) == nil {
 					if int(table.size.Value(0)) >= table.growCap {

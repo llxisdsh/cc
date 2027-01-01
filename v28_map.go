@@ -1120,6 +1120,9 @@ func (m *V28Map[K, V]) resizeIfNeeded(table *v28Table[K, V]) {
 	if v28EnableStoreInGrow && table.allocating.Load() != 0 {
 		return
 	}
+	// storeIn and computeIn use the current P's Add result as a cheap gate
+	// before reaching this aggregate count. A missed sample only delays growth;
+	// a full probe window still forces a resize.
 	// Count tombstones toward growCap. A separate tombstone threshold
 	// could force a full copy even when inserts can still reuse lanes.
 	occupied := int(table.size.Value(v28CntOccupied))

@@ -4381,6 +4381,10 @@ func testComputeRangeAutoShrink[M interface {
 			m := newMap(opts...)
 			floor := roots(m)
 			n := int(floor*slots) * 8
+			// This helper tests ComputeRange's shrink behavior. Grow explicitly
+			// so it does not depend on each map's sampled automatic-growth policy;
+			// automatic growth is covered by separate tests.
+			m.Grow(n)
 			for k := range n {
 				m.Store(k, k)
 			}
