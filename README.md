@@ -1,8 +1,8 @@
-# **C**oncurrent **C**ore
+# Concurrent Core
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/llxisdsh/cc.svg)](https://pkg.go.dev/github.com/llxisdsh/cc)
 
-**Concurrent Core for Go** — a lightweight, high-performance toolkit designed for critical paths where latency and allocation matter.
+**Concurrent Core for Go** is a compact toolkit for concurrent maps and synchronization primitives, with a focus on predictable latency and low allocation.
 
 ## Installation
 
@@ -10,71 +10,72 @@
 go get github.com/llxisdsh/cc
 ```
 
-## Core Components
+## Components
 
-### 🚀 Concurrent Maps
+### Concurrent maps
 
-State-of-the-art concurrent map implementations, delivering extreme performance in a lightweight package.
+Several map implementations cover general-purpose, flat-storage, ordered, and experimental open-addressing workloads.
 
-| Component                        | Description                                                                      | Ideal Use Case                                                                   |
+| Component                        | Description                                                                      | Typical use                                                                      |
 | -------------------------------- | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| [**Map**](./map.go)              | **Lock-free reads**, fine-grained write locking. Drop-in `sync.Map` replacement. | General purpose, mixed R/W workloads.                                            |
-| [**FlatMap**](./flat_map.go)     | **Flat-storage map**, compact open-addressing with low GC pressure.              | Performance-sensitive workloads that benefit from fast reads and iteration.      |
-| [**SkipMap**](./skip_map.go)     | **Ordered map**, providing lock-free concurrent lookups, reads, and iteration.   | Highly concurrent ordered data access.                                           |
-| [**FunnelMap**](./funnel_map.go) | **Highly robust**, utilizes SkipMap for collisions and PLocal for size tracking. | Extreme resilience against poor hash distributions without degradation.          |
-| [**OFHTMap**](./ofht_map.go)     | **Experimental**, optimistic open-addressing with inline key/value storage.      | Lowest GC overhead for allocation-sensitive workloads.                           |
-| [**DWHTMap**](./dwht_map.go)     | **Experimental**, fully lock-free open-addressing with DWCAS slot publication.   | Low-latency reads and writes under high concurrency.                             |
-| [**V28Map**](./v28_map.go)       | **Experimental**, portable SIMD-probed open-addressing with separate entries.    | High load factor and compact memory use with hardware acceleration where supported. |
-| [**V6Map**](./v6_map.go)         | **Experimental**, SWAR-probed open-addressing with compact 6-slot buckets.       | Low-GC flat storage with portable fast probing and moderate load factor.         |
+| [**Map**](./map.go)              | Lock-free reads with fine-grained write locking. Drop-in `sync.Map` replacement. | General-purpose mixed read/write workloads.                                      |
+| [**FlatMap**](./flat_map.go)     | Flat storage with compact open addressing and low GC pressure.                   | Read-heavy workloads that benefit from fast lookup and iteration.                |
+| [**SkipMap**](./skip_map.go)     | Ordered map with concurrent lookup, read, and iteration support.                 | Concurrent ordered data access.                                                   |
+| [**FunnelMap**](./funnel_map.go) | Uses `SkipMap` for collision handling and `PLocal` for size tracking.             | Workloads with difficult or adversarial hash distributions.                      |
+| [**OFHTMap**](./ofht_map.go)     | Experimental optimistic open addressing with inline key/value storage.           | Allocation-sensitive workloads.                                                   |
+| [**DWHTMap**](./dwht_map.go)     | Experimental lock-free open addressing with DWCAS slot publication.              | Concurrent reads and writes with inline storage.                                  |
+| [**V28Map**](./v28_map.go)       | Experimental portable SIMD-probed open addressing with separate entries.         | High load factors when SIMD acceleration is available.                            |
+| [**V6Map**](./v6_map.go)         | Experimental SWAR-probed open addressing with compact six-slot buckets.          | Portable probing with low GC overhead.                                            |
 
-> **Note**: `Map` is a streamlined version of [llxisdsh/pb](https://github.com/llxisdsh/pb). `FlatMap` is the stable flat-storage API, currently backed by `V6Map`.
->
-> `V28Map` uses portable `simd` by default on Go 1.28+, with software emulation when hardware acceleration is unavailable. On Go 1.26 and 1.27, it uses the AVX2 backend on `amd64` with `GOEXPERIMENT=simd` (AVX2 CPU required). In all other cases, `V28Map` falls back to `Map`.
->
-> See the [benchmark](./benchmark) directory for throughput, tail latency, memory usage, cold starts, and architectural details.
+The map implementations are related as follows:
 
-### ⚡ Processor Local
+- `Map` is a streamlined version of [llxisdsh/pb](https://github.com/llxisdsh/pb).
+- `FlatMap` is the stable flat-storage API, currently backed by `V6Map`.
+- `V28Map` uses portable `simd` by default on Go 1.28 and later, with software emulation when hardware acceleration is unavailable. Go 1.26 and 1.27 use the AVX2 backend on `amd64` when built with `GOEXPERIMENT=simd` and require an AVX2 CPU. In all other configurations, including Go 1.24/1.25, `GOEXPERIMENT=nosimdstable`, and all `-race` builds, `V28Map` is an alias for `Map`.
+- See the [benchmark](./benchmark) directory for throughput, tail latency, memory usage, cold starts, and implementation details.
 
-- [**PLocal[T]**](./p_local.go): Processor-local storage. Shards data by P (GOMAXPROCS) to minimize lock contention. Ideal for high-throughput counters or temporary buffers.
+### Processor-local storage
 
-### 🧵 Execution Patterns
+- [**PLocal[T]**](./p_local.go): Processor-local storage. Shards data by P (`GOMAXPROCS`) to reduce contention for counters and temporary buffers.
+
+### Execution patterns
 
 Tools to manage task execution and flow.
 
-- [**WorkerPool**](./worker_pool.go): Robust, high-performance worker pool with zero-allocation on happy path.
-- [**OnceGroup[K, V]**](./once_group.go): Coalesces in-flight duplicate requests (singleflight). \~20× faster than `singleflight` with panic propagation.
+- [**WorkerPool**](./worker_pool.go): Worker pool with zero allocation on the common path.
+- [**OnceGroup[K, V]**](./once_group.go): Coalesces in-flight duplicate requests with panic propagation.
 
-### 🔒 Synchronization Primitives
+### Synchronization primitives
 
-Atomic, low-overhead coordination tools built on runtime semaphores.
+Low-overhead coordination tools built on atomics and runtime semaphores.
 
-| Primitive                                     | Metaphor            | Behavior                                                                 | Key Usage                               |
-| :-------------------------------------------- | :------------------ | :----------------------------------------------------------------------- | :-------------------------------------- |
-| [**Latch**](./latch.go)                       | **One-time Door**   | Starts closed. Once `Open()`, stays open forever.                        | Initialization, Shutdown signal.        |
-| [**Gate**](./gate.go)                         | **Manual Door**     | `Open()`/`Close()`/`Pulse()`. Supports broadcast wakeups.                | Pausing/Resuming, Cond-like signals.    |
-| [**Rally**](./rally.go)                       | **Meeting Point**   | `Meet(n)` waits until n parties arrive, then releases all.               | CyclicBarrier, MapReduce stages.        |
-| [**Phaser**](./phaser.go)                     | **Dynamic Barrier** | Dynamic party registration with split-phase `Arrive()`/`AwaitAdvance()`. | Java-style Phaser, Pipeline stages.     |
-| [**Epoch**](./epoch.go)                       | **Milestone**       | `WaitAtLeast(n)` blocks until counter reaches n. No thundering herd.     | Phase coordination, Version gates.      |
-| [**Barter**](./barter.go)                     | **Exchanger**       | Two goroutines swap values at a sync point.                              | Producer-Consumer handoff.              |
-| [**RWLock**](./rw_lock.go)                    | **Read-Write Lock** | Spin-based R/W lock; a writer gates subsequent readers.                   | Low-latency workloads where bounded spinning is acceptable. |
-| [**TicketLock**](./ticket_lock.go)            | **Ticket Queue**    | FIFO spin-lock with ticket algorithm.                                    | Fair mutex, Latency-sensitive paths.    |
-| [**BitLock**](./bit_lock.go)                  | **Bit Lock**        | Spins on a specific bit mask.                                            | Fine-grained, memory-constrained locks. |
-| [**SeqLock**](./seq_lock.go)                  | **Sequence Lock**   | Optimistic reads with version counting.                                  | Tear-free snapshots, Read-heavy.        |
-| [**FairSemaphore**](./fair_semaphore.go)      | **FIFO Queue**      | Strict FIFO ordering for permit acquisition.                             | Anti-starvation scenarios.              |
-| [**TicketLockGroup**](./ticket_lock_group.go) | **Keyed Lock**      | Per-key locking with auto-cleanup.                                       | User/Resource isolation.                |
-| [**RWLockGroup**](./rw_lock_group.go)         | **Keyed R/W Lock**  | Per-key R/W locking with auto-cleanup.                                   | Config/Data partitioning.               |
-| [**WaitGroup**](./wait_group.go)              | **Reusable WG**     | Supports `TryWait()` & `Waiters()`. Reusable immediately.                | Batch processing.                       |
+| Primitive                                     | Behavior                                                                  | Typical use                               |
+| :-------------------------------------------- | :------------------------------------------------------------------------ | :---------------------------------------- |
+| [**Latch**](./latch.go)                       | One-shot signal; `Open()` releases all waiters and stays open.             | Initialization and shutdown signals.      |
+| [**Gate**](./gate.go)                         | Reusable `Open()`/`Close()`/`Pulse()` barrier with broadcast wakeups.      | Pausing and resuming workers.             |
+| [**Rally**](./rally.go)                       | Cyclic barrier; `Meet(n)` releases all parties once n arrive.              | Batch coordination and MapReduce stages.  |
+| [**Phaser**](./phaser.go)                     | Dynamic barrier with split-phase arrival and advance.                       | Pipeline stages and phased algorithms.    |
+| [**Epoch**](./epoch.go)                       | `WaitAtLeast(n)` waits for a counter threshold without a thundering herd.  | Phase coordination and version gates.    |
+| [**Barter**](./barter.go)                     | Exchanges values between two goroutines at a synchronization point.       | Producer-consumer handoff.               |
+| [**RWLock**](./rw_lock.go)                    | Writer-preferred spin-based read-write lock.                               | Low-latency paths with bounded spinning.  |
+| [**TicketLock**](./ticket_lock.go)            | FIFO spin lock based on ticket ownership.                                  | Fair mutual exclusion.                   |
+| [**BitLock**](./bit_lock.go)                  | Locks a selected bit in a word.                                             | Fine-grained, compact locking.            |
+| [**SeqLock**](./seq_lock.go)                  | Optimistic reads protected by a sequence counter.                           | Tear-free snapshots for read-heavy data. |
+| [**FairSemaphore**](./fair_semaphore.go)      | Strict FIFO ordering for permit acquisition.                                | Fair resource admission.                 |
+| [**TicketLockGroup**](./ticket_lock_group.go) | Per-key ticket locks with automatic cleanup.                                 | User or resource isolation.              |
+| [**RWLockGroup**](./rw_lock_group.go)         | Per-key read-write locks with automatic cleanup.                             | Partitioned data access.                 |
+| [**WaitGroup**](./wait_group.go)              | Reusable wait group with `TryWait()` and `Waiters()`.                        | Repeated batch processing.               |
 
-> **Design Philosophy**: Minimal footprint, direct `runtime_semacquire` integration. Most primitives are zero-alloc on hot paths.
+**Implementation note.** The primitives favor a small footprint, direct runtime semaphore integration, and allocation-free hot paths where practical.
 
-### 🛠️ Concurrency Helpers
+### Concurrency helpers
 
-Generic helpers to add Timeout and Context cancellation support to any blocking operation, plus tools for periodic and parallel execution.
+Generic helpers for adding context cancellation and timeouts to blocking operations, plus utilities for periodic and parallel execution.
 
-- **`Wait` / `WaitTimeout`**: Add Context cancellation or Timeouts to blocking functions.
-- **`Do`**: Execute functions returning errors with Context support.
-- **`Repeat`**: Run actions periodically until Context is cancelled or an error occurs.
-- **`Parallel`**: Execute N tasks concurrently with fail-fast error handling.
+- **`Wait` / `WaitTimeout`**: Add context cancellation or timeouts to blocking functions.
+- **`Do`**: Execute a function returning an error with context support.
+- **`Repeat`**: Run an action periodically until the context is cancelled or an error occurs.
+- **`Parallel`**: Execute tasks concurrently with fail-fast error handling.
 
 ## Quick Start
 
@@ -86,23 +87,23 @@ package main
 import "github.com/llxisdsh/cc"
 
 func main() {
-    // 1. Standard Map (Lock-free reads, sync.Map compatible)
+    // Map: sync.Map-compatible API with lock-free reads
     var m cc.Map[string, int]
     m.Store("foo", 1)
 
-    // 2. FlatMap (Flat-storage map)
+    // FlatMap: flat storage
     fm := cc.NewFlatMap[string, int](cc.WithCapacity(1000))
     fm.Store("bar", 2)
 
-    // 3. SkipMap (Ordered skip list with lock-free reads)
+    // SkipMap: ordered concurrent map
     sm := cc.NewSkipMap[string, int]()
     sm.Store("baz", 3)
 
-    // 4. FunnelMap (High-throughput, extreme collision resilience)
+    // FunnelMap: resilient collision handling
     funnel := cc.NewFunnelMap[string, int]()
     funnel.Store("qux", 4)
 
-    // 5. Compute (Atomic Read-Modify-Write)
+    // Compute: atomic read-modify-write
     // The callback runs under the key's root bucket lock.
     m.Compute("foo", func(e *cc.MapEntry[string, int]) {
         if e.Loaded() {
@@ -114,7 +115,7 @@ func main() {
         }
     })
 
-    // 6. Rebuild blocks new writers while running a batch of updates.
+    // Rebuild blocks new writers while running a batch of updates.
     // Readers can observe each update during the rebuild.
     m.Rebuild(func(r *cc.MapRebuild[string, int]) {
         r.Store("new", 1)
@@ -124,7 +125,7 @@ func main() {
         })
     })
 
-    // 7. By default, cc's hash maps use the int key itself as the initial hash.
+    // By default, cc's hash maps use the int key itself as the initial hash.
     // This is fast for sequential or uniformly random IDs.
     var sequential cc.Map[int, int]
 
@@ -138,26 +139,25 @@ func main() {
 }
 ```
 
-### PLocal (Processor-Local Storage)
+### Processor-local storage
+
+`PLocal` keeps one shard per Go P, reducing contention when a shared counter or
+temporary state would otherwise become a hot spot. The common forms are:
 
 ```go
-// 1. Scalable Counter (PLocalCounter)
+// One counter distributed across the available Ps.
 var c cc.PLocalCounter
-// High throughput: Writes are sharded by P, avoiding global lock contention
-c.Add(1)         // Scalable: No global lock
-sum := c.Value() // Aggregates across all Ps
+c.Add(1)
+total := c.Value()
 
-// 2. Multi-counter P-local slots (PLocalCounterN)
-var cn cc.PLocalCounterN
-// Each P-local shard packs multiple counters into one cache line,
-// so tracking several counters does not use more cache-line slots than PLocalCounter.
-cn.Add(0, 1)
-cn.Add(1, 2)
-total0 := cn.Value(0)
+// A fixed group of P-local counters for a hot path.
+counters := cc.NewPooledLocalCounterN(2)
+counters.Add(0, 1)
+counters.Add(1, 2)
+total0 := counters.Value(0)
 
-// 3. Generic PLocal
+// Generic processor-local state.
 var p cc.PLocal[*bytes.Buffer]
-// Run fn pinned to current P with local shard
 p.With(func(buf **bytes.Buffer) {
     if *buf == nil { *buf = new(bytes.Buffer) }
     (*buf).WriteString("data")
@@ -228,9 +228,9 @@ err := cc.Parallel(ctx, 10, func(ctx context.Context, i int) error {
 })
 ```
 
-### Primitives Gallery
+### Primitive examples
 
-#### 1. Coordination
+#### Coordination
 
 ```go
 // Latch: One-shot signal (e.g., init finished)
@@ -255,7 +255,7 @@ wg.Go(func() { /* work */ })
 err := cc.WaitTimeout(time.Second, wg.Wait)
 ```
 
-#### 2. Advanced Locking
+#### Locking
 
 ```go
 // RWLock: Writer-preferred R/W lock (avoids writer starvation)
@@ -280,7 +280,7 @@ cc.SeqLockWrite(&sl, &slot, "data") // Writer
 val := cc.SeqLockRead(&sl, &slot)   // Reader (optimistic, no blocking)
 ```
 
-#### 3. Keyed Locks (Auto-cleanup)
+#### Keyed locks
 
 ```go
 // Lock by key (string, int, etc.) without memory leaks
@@ -291,7 +291,7 @@ locks.Lock("user:123")
 locks.Unlock("user:123")
 ```
 
-#### 4. Specialized
+#### Other primitives
 
 ```go
 // Phaser: Dynamic barrier (Java-style)
